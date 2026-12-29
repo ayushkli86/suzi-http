@@ -608,6 +608,11 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: application/json\n\n{\"note\":\"Bearer\\u0020rawbodysecret91\"}\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralPrefixedNestedSecret91\"}}\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": [\"LiteralPrefixedArraySecret91\"]}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix key=LiteralPrefixKeySecret91\n",
+            "# @graphql\nPOST https://example.test/\nContent-Type: application/json\n\nmutation { login(password: \"LiteralGraphqlSecret91\") { ok } }\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": \"LiteralUnterminatedSecret91\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralTruncatedSecret91\"\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": [\"LiteralTruncatedArraySecret91\"\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",
@@ -655,6 +660,6 @@ mod sensitivity_tests {
         let captures = BTreeMap::new();
         let store = BTreeMap::new();
         let source = "POST https://example.test/\nContent-Type: text/plain\n\n\"password\": \"unterminated\n";
-        assert!(!resolve(source, &captures, &store));
+        assert!(resolve(source, &captures, &store));
     }
 }

@@ -1372,20 +1372,12 @@ pub fn request_has_credentials(
 
 /// Register live file-body text so credentials or plain secrets echoed in output are redacted.
 pub fn register_file_body_bytes(bytes: &[u8], known: &mut BTreeSet<String>) {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    let _ = request_has_credentials("", &[], Some(text), known);
+    let text = String::from_utf8_lossy(bytes).replace('\u{FFFD}', "\n");
+    let _ = request_has_credentials("", &[], Some(&text), known);
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    known.insert(trimmed.to_string());
+    let _ = insert_generic_secret(trimmed, known);
     for line in text.lines() {
-        let line = line.trim();
-        if !line.is_empty() {
-            known.insert(line.to_string());
-        }
+        let _ = insert_generic_secret(line.trim(), known);
     }
 }
 
@@ -1402,11 +1394,17 @@ fn url_has_sensitive_parts(url: &str, known: &mut BTreeSet<String>) -> bool {
         matched = true;
         insert_url_credential(password, known);
     }
-    for pair in parsed.query().unwrap_or("").split(['&', ';', '\n', '\r']) {
+    for pair in parsed
+        .query()
+        .unwrap_or("")
+        .split(['&', ';', ',', '\n', '\r'])
+    {
         if pair.is_empty() {
             continue;
         }
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let raw_key = raw_key.trim();
+        let raw_key = raw_key.split_whitespace().last().unwrap_or(raw_key);
         let decoded_key = percent_decode(raw_key).unwrap_or_else(|| raw_key.to_string());
         if crate::import::is_sensitive_key(&decoded_key) {
             matched = true;
@@ -1441,7 +1439,7 @@ fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth:
             matched |= line_matched;
         }
     }
-    for pair in text.split(['&', '?', ';', '\n', '\r']) {
+    for pair in text.split(['&', '?', ';', ',', '\n', '\r']) {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
@@ -1449,6 +1447,7 @@ fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth:
             continue;
         }
         let key = key.trim();
+        let key = key.split_whitespace().last().unwrap_or(key);
         let decoded_key = percent_decode(key);
         if crate::import::is_sensitive_key(decoded_key.as_deref().unwrap_or(key)) {
             matched = true;
@@ -1462,10 +1461,11 @@ fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth:
         }
     }
     let quoted = collect_sensitive_quoted_pairs(text, known, depth.saturating_sub(1));
+    let unquoted = collect_unquoted_sensitive_pairs(text, known, depth.saturating_sub(1));
     let form_pattern = SENSITIVE_FORM_PAIR
         .captures_iter(text)
         .any(|captures| !captures[1].is_empty());
-    matched || quoted || form_pattern
+    matched || quoted || unquoted || form_pattern
 }
 
 /// Scan valid JSON with a streaming visitor so duplicate keys and every array element are visited.
@@ -1648,7 +1648,13 @@ fn collect_quoted_value(
                 }
                 end += 1;
             }
-            if end >= bytes.len() || end <= index + 1 {
+            if end >= bytes.len() {
+                if !sensitive {
+                    return false;
+                }
+                return scan_sensitive_fragment(&text[index..], known, depth);
+            }
+            if end <= index + 1 {
                 return false;
             }
             let raw = &text[index + 1..end];
@@ -1670,13 +1676,13 @@ fn collect_quoted_value(
         }
         b'{' | b'[' if sensitive => {
             let Some(end) = matching_brace_end(text, index) else {
-                return false;
+                return scan_sensitive_fragment(&text[index..], known, depth);
             };
             let nested = &text[index..=end];
             if let Some(matched) = scan_request_json(nested, known, depth.saturating_sub(1), true) {
                 return matched;
             }
-            text_has_credential_shape_at(nested, known, depth.saturating_sub(1))
+            scan_sensitive_fragment(nested, known, depth)
         }
         b',' | b'}' | b']' | b'{' | b'[' => false,
         b'n' if bytes[index..].starts_with(b"null") => false,
@@ -1696,6 +1702,40 @@ fn collect_quoted_value(
             }
         }
     }
+}
+
+fn collect_unquoted_sensitive_pairs(
+    text: &str,
+    known: &mut BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    let bytes = text.as_bytes();
+    let mut matched = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b':' {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 {
+            let byte = bytes[start - 1];
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if start < end && crate::import::is_sensitive_key(&text[start..end]) {
+            matched |= collect_quoted_value(text, index + 1, true, known, depth);
+        }
+        index += 1;
+    }
+    matched
 }
 
 fn matching_brace_end(text: &str, index: usize) -> Option<usize> {
@@ -1737,6 +1777,83 @@ fn matching_brace_end(text: &str, index: usize) -> Option<usize> {
         cursor += 1;
     }
     None
+}
+
+fn scan_sensitive_fragment(text: &str, known: &mut BTreeSet<String>, depth: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut matched = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' => {
+                let quote = bytes[index];
+                let start = index + 1;
+                let mut end = start;
+                let mut escaped = false;
+                while end < bytes.len() {
+                    match bytes[end] {
+                        b'\\' if !escaped => escaped = true,
+                        byte if byte == quote && !escaped => break,
+                        _ => escaped = false,
+                    }
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    let raw = text[start..].trim();
+                    if !raw.is_empty() {
+                        insert_credential(raw, known);
+                        matched = true;
+                    }
+                    break;
+                }
+                let raw = &text[start..end];
+                let value = if quote == b'"' {
+                    serde_json::from_str::<String>(&text[index..end + 1])
+                        .unwrap_or_else(|_| raw.to_string())
+                } else {
+                    raw.replace("\\'", "'").replace("\\\\", "\\")
+                };
+                let mut after = end + 1;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if !(after < bytes.len() && bytes[after] == b':') && !value.is_empty() {
+                    insert_credential(&value, known);
+                    matched = true;
+                    if depth > 0 {
+                        matched |= text_has_credential_shape_at(&value, known, depth - 1);
+                    }
+                }
+                index = end + 1;
+            }
+            b':' => {
+                let mut next = index + 1;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if next < bytes.len()
+                    && !matches!(bytes[next], b'"' | b'\'' | b'{' | b'[' | b'}' | b']' | b',')
+                    && !text[next..].starts_with("null")
+                {
+                    let end = text[next..]
+                        .char_indices()
+                        .find(|(_, ch)| ch.is_whitespace() || matches!(ch, ',' | '}' | ']'))
+                        .map(|(offset, _)| next + offset)
+                        .unwrap_or(bytes.len());
+                    let token = text[next..end].trim();
+                    if !token.is_empty() {
+                        insert_credential(token, known);
+                        matched = true;
+                    }
+                    index = end;
+                } else {
+                    index += 1;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    matched
 }
 
 /// Add a cookie value together with its unquoted and percent-decoded forms.
