@@ -1403,7 +1403,20 @@ fn text_has_credential_shape(text: &str) -> bool {
         let decoded = percent_decode(key);
         crate::import::is_sensitive_key(decoded.as_deref().unwrap_or(key))
     });
+    let quoted_pair = QUOTED_PAIR.captures_iter(text).any(|captures| {
+        crate::import::is_sensitive_key(&captures[1])
+            && captures
+                .get(2)
+                .or_else(|| captures.get(3))
+                .is_some_and(|value| {
+                    !value
+                        .as_str()
+                        .trim_matches(|ch| ch == '"' || ch == '\'')
+                        .is_empty()
+                })
+    });
     form_pair
+        || quoted_pair
         || SENSITIVE_FORM_PAIR
             .captures_iter(text)
             .any(|captures| !captures[1].is_empty())

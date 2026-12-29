@@ -499,6 +499,7 @@ pub(super) fn run_live_resolved(
                 match refresh_cached_oauth_token(
                     &session.cache_key,
                     oauth_client,
+                    cookie_jar,
                     request_timeout,
                     token_cache,
                     known_values,

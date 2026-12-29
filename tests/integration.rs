@@ -203,6 +203,42 @@ fn route(req: &Recorded) -> Response {
             ],
             body: Vec::new(),
         },
+        "/oauth/token/redirect-cookie-hop" => Response {
+            status: 302,
+            headers: vec![
+                (
+                    "Location".into(),
+                    "/oauth/token/redirect-cookie-hop-final".into(),
+                ),
+                (
+                    "Set-Cookie".into(),
+                    "sid=HopCookieSecretHop9f3a; Path=/; HttpOnly".into(),
+                ),
+            ],
+            body: Vec::new(),
+        },
+        "/oauth/token/redirect-cookie-hop-final" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://hopcookiesecrethop9f3a.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/oauth/token/redirect-cookie-mixed" => Response {
+            status: 302,
+            headers: vec![
+                (
+                    "Location".into(),
+                    "http://oauthcookiesecretmix9f3a.attacker.invalid:9999/collect".into(),
+                ),
+                (
+                    "Set-Cookie".into(),
+                    "session=OAuthCookieSecretMix9f3a; Path=/; HttpOnly".into(),
+                ),
+            ],
+            body: Vec::new(),
+        },
         _ if path.starts_with("/redirect-external/") => {
             let status: u16 = path.trim_start_matches("/redirect-external/").parse().unwrap_or(302);
             Response {
@@ -15902,6 +15938,53 @@ fn many_redirect_limits_work_with_lazy_client_cache() {
         results.iter().all(|result| result["status"] == 200),
         "{doc}"
     );
+}
+
+#[test]
+fn oauth_blocked_redirect_redacts_intermediate_hop_and_lowercased_cookies() {
+    for (path, cookie_value, cookie_lower, hops) in [
+        (
+            "/oauth/token/redirect-cookie-hop",
+            "HopCookieSecretHop9f3a",
+            "hopcookiesecrethop9f3a",
+            2,
+        ),
+        (
+            "/oauth/token/redirect-cookie-mixed",
+            "OAuthCookieSecretMix9f3a",
+            "oauthcookiesecretmix9f3a",
+            1,
+        ),
+    ] {
+        let dir = TestDir::new("oauth-redirect-cookie-redaction");
+        let server = TestServer::start();
+        let base = server.base();
+        dir.write(
+            "oauth-redirect-cookie.http",
+            &format!(
+                "# @oauth client_credentials {base}{path} client_id=id client_secret=client-secret\nGET {base}/me\n"
+            ),
+        );
+
+        let out = suzi(dir.path(), &["run", "oauth-redirect-cookie.http", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{doc}");
+        assert!(error.contains("attacker.invalid:9999"), "{doc}");
+        for needle in [cookie_value, cookie_lower] {
+            assert!(!error.contains(needle), "{error}");
+            assert!(!stdout(&out).contains(needle), "{}", stdout(&out));
+            assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
+        }
+        assert_eq!(server.request_count(), hops);
+    }
 }
 
 #[test]

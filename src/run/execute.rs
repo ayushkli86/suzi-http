@@ -398,6 +398,7 @@ fn execute_request(
                                 &mut resolved,
                                 &vars,
                                 oauth_client,
+                                &state.cookie_jar,
                                 request.directives.timeout.map(Duration::from_secs),
                                 &mut state.token_cache,
                                 &mut state.known_values,
