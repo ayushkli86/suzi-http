@@ -68,9 +68,9 @@ fn origin_label(url: &Url) -> String {
     format!("{}://{authority}", url.scheme())
 }
 
-/// Redact known values from an origin label, matching case-insensitively without adding short
+/// Redact known values from rendered text, matching case-insensitively without adding short
 /// lowercase strings to the run's global known values. Host parsing lowercases hostnames.
-pub(super) fn redact_origin_label(origin: &str, known_values: &BTreeSet<String>) -> String {
+pub(super) fn redact_known_case_insensitive(text: &str, known_values: &BTreeSet<String>) -> String {
     let mut needles: Vec<String> = known_values
         .iter()
         .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
@@ -79,7 +79,7 @@ pub(super) fn redact_origin_label(origin: &str, known_values: &BTreeSet<String>)
         .collect();
     needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
-    let mut redacted = origin.to_string();
+    let mut redacted = text.to_string();
     for needle in &needles {
         redacted = replace_case_insensitive(&redacted, needle);
     }
@@ -153,7 +153,7 @@ mod tests {
     fn origin_label_redacts_short_known_values_case_insensitively() {
         let known = BTreeSet::from(["AbC".to_string()]);
         assert_eq!(
-            redact_origin_label("http://abc.attacker.invalid:9999", &known),
+            redact_known_case_insensitive("http://abc.attacker.invalid:9999", &known),
             "http://***.attacker.invalid:9999"
         );
     }

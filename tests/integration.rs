@@ -383,6 +383,14 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-learned/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://abcdefgh.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-set-short-cookie" => Response {
             status: 302,
             headers: vec![
@@ -440,6 +448,14 @@ fn route(req: &Recorded) -> Response {
         },
         "/redirect-to-port" => Response {
             status: 302,
+            headers: vec![(
+                "Location".into(),
+                format!("http://127.0.0.1:{}/collect", target_port(req)),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-to-port-307" => Response {
+            status: 307,
             headers: vec![(
                 "Location".into(),
                 format!("http://127.0.0.1:{}/collect", target_port(req)),
@@ -16630,6 +16646,111 @@ GET {base}/redirect-set-short-cookie
         stderr(&out)
     );
     assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn escaped_token_in_json_body_blocks_cross_origin_redirect() {
+    let dir = TestDir::new("escaped-token-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write(
+        "escaped.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nContent-Type: application/json\n\n{{\"note\":\"Bearer\\u0020rawbodysecret91\"}}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "escaped.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 307, "{doc}");
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(
+        error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+        "{error}"
+    );
+    assert_eq!(source.request_count(), 1);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn dry_run_redacts_literal_header_and_body_credentials() {
+    let dir = TestDir::new("dry-run-literal-credentials");
+    let header_secret = "LowerCase-Header-Secret-91aF";
+    let body_secret = "literal-body-secret";
+    let session_secret = "literal-session-secret";
+    dir.write(
+        "dry.http",
+        &format!(
+            "POST https://x.example/\nX-Password: {header_secret}\nContent-Type: application/json\n\n{{\"credentials\":\"{body_secret}\",\"session_id\":\"{session_secret}\"}}\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "dry.http", "--dry-run", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    for needle in [header_secret, body_secret, session_secret] {
+        assert!(!stdout(&out).contains(needle), "{}", stdout(&out));
+        assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn jobs_redact_credentials_learned_by_independent_requests_in_errors() {
+    let dir = TestDir::new("jobs-independent-redirect-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "jobs.http",
+        &format!(
+            "\
+# @name first
+GET {base}/collect
+X-Api-Key: AbCdEfGh
+
+###
+# @name second
+GET {base}/redirect-external-learned/302
+X-Api-Key: OtherSecret-99
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "jobs.http", "--jobs", "2", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{doc}");
+    let second = results
+        .iter()
+        .find(|result| result["name"] == "second")
+        .unwrap();
+    let error = second["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{second}");
+    assert!(
+        error.contains("http://***.attacker.invalid:9999"),
+        "{error}"
+    );
+    assert!(!error.contains("abcdefgh"), "{error}");
+    assert!(!stdout(&out).contains("abcdefgh"), "{}", stdout(&out));
+    assert!(!stderr(&out).contains("abcdefgh"), "{}", stderr(&out));
 }
 
 #[test]

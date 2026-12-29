@@ -1343,15 +1343,14 @@ pub fn collect_request_credentials(
     for (name, value) in headers {
         let header = BTreeMap::from([(name.clone(), value.clone())]);
         matched |= collect_response_credentials("", &header, known);
+        if crate::import::is_sensitive_key(name) {
+            matched |= insert_header_credential(name, value, known);
+        }
     }
     let Some(body) = body else {
         return matched;
     };
-    matched |= scan_existing_body_patterns(body, known);
-    match serde_json::from_str::<Value>(body) {
-        Ok(value) => matched |= scan_json_sensitive(&value, known),
-        Err(_) => matched |= scan_quoted_pairs(body, known),
-    }
+    matched |= text_has_credential_shape(body, known);
     matched
 }
 
@@ -1364,16 +1363,11 @@ pub fn request_has_credentials(
     known: &mut BTreeSet<String>,
 ) -> bool {
     let matched = collect_request_credentials(url, headers, body, known);
-    let mut sensitive_header = false;
-    for (name, value) in headers {
-        if crate::import::is_sensitive_key(name) {
-            insert_header_credential(name, value, known);
-            sensitive_header = true;
-        }
-    }
+    let sensitive_header = headers
+        .iter()
+        .any(|(name, _)| crate::import::is_sensitive_key(name));
     let sensitive_url = url_has_sensitive_parts(url, known);
-    let sensitive_body = body.is_some_and(|text| text_has_credential_shape(text, known));
-    matched || sensitive_header || sensitive_url || sensitive_body
+    matched || sensitive_header || sensitive_url
 }
 
 fn url_has_sensitive_parts(url: &str, known: &mut BTreeSet<String>) -> bool {
@@ -1417,10 +1411,10 @@ fn text_has_credential_shape(text: &str, known: &mut BTreeSet<String>) -> bool {
 }
 
 fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth: usize) -> bool {
-    if let Some(matched) = scan_request_json(text, known, depth) {
-        return matched;
+    let mut matched = scan_existing_body_patterns(text, known);
+    if let Some(json_matched) = scan_request_json(text, known, depth) {
+        return matched || json_matched;
     }
-    let mut matched = false;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if let Some(line_matched) = scan_request_json(line.trim_end_matches(','), known, depth) {
             matched |= line_matched;
@@ -1628,7 +1622,7 @@ fn collect_quoted_value(
                 }
                 end += 1;
             }
-            if end <= index + 1 {
+            if end >= bytes.len() || end <= index + 1 {
                 return false;
             }
             let raw = &text[index + 1..end];

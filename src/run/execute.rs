@@ -1199,6 +1199,12 @@ pub fn run_file_groups_with_cancel(
         explain_uncaptured(&mut results, &tasks);
     }
 
+    for result in &mut results {
+        if let Some(error) = &mut result.error {
+            *error = super::redirect::redact_known_case_insensitive(error, &state.known_values);
+        }
+    }
+
     if let (Some(name), true) = (&session_name, live_session) {
         let oauth = state
             .token_cache

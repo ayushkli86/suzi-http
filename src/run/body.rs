@@ -603,6 +603,7 @@ mod sensitivity_tests {
             "GET https://example.test/?a=1;session_id=LiteralSemisSecret91\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"payload\":\"{\\\"password\\\":\\\"LiteralWrapSecret91\\\"}\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"LiteralFirstDup\",\"password\":\"LiteralSecondDup\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"note\":\"Bearer\\u0020rawbodysecret91\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",
@@ -643,5 +644,13 @@ mod sensitivity_tests {
         let source =
             format!("POST https://example.test/\nContent-Type: application/json\n\n{payload}\n");
         assert!(resolve(&source, &captures, &store), "{source}");
+    }
+
+    #[test]
+    fn unterminated_quoted_body_does_not_panic() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let source = "POST https://example.test/\nContent-Type: text/plain\n\n\"password\": \"unterminated\n";
+        assert!(!resolve(source, &captures, &store));
     }
 }
