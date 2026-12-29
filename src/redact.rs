@@ -1451,7 +1451,7 @@ fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth:
         let decoded_key = percent_decode(key);
         if crate::import::is_sensitive_key(decoded_key.as_deref().unwrap_or(key)) {
             matched = true;
-            let raw = clean_pair_value(value.trim_matches(|ch| ch == '"' || ch == '\''));
+            let raw = clean_pair_value(value.trim().trim_matches(|ch| ch == '"' || ch == '\''));
             insert_credential(&raw, known);
             if let Some(decoded) = percent_decode(&raw)
                 && decoded != raw
@@ -1636,6 +1636,34 @@ fn collect_quoted_value(
     let Some(&first) = bytes.get(index) else {
         return false;
     };
+    if text[index..].starts_with("\"\"\"") {
+        let mut end = index + 3;
+        let mut closed = false;
+        while end < bytes.len() {
+            if text[end..].starts_with("\\\"\"\"") {
+                end += 4;
+                continue;
+            }
+            if text[end..].starts_with("\"\"\"") {
+                closed = true;
+                break;
+            }
+            end += 1;
+        }
+        if !closed {
+            return scan_sensitive_fragment(&text[index..], known, depth);
+        }
+        let value = &text[index + 3..end];
+        let mut matched = false;
+        if sensitive && !value.is_empty() {
+            matched = true;
+            insert_credential(value, known);
+        }
+        if depth > 0 && !value.is_empty() {
+            matched |= text_has_credential_shape_at(value, known, depth - 1);
+        }
+        return matched;
+    }
     match first {
         b'"' | b'\'' => {
             let mut end = index + 1;
@@ -1649,10 +1677,15 @@ fn collect_quoted_value(
                 end += 1;
             }
             if end >= bytes.len() {
-                if !sensitive {
-                    return false;
+                let raw = &text[index + 1..];
+                if sensitive {
+                    return scan_sensitive_fragment(&text[index..], known, depth);
                 }
-                return scan_sensitive_fragment(&text[index..], known, depth);
+                let unescaped = raw
+                    .replace("\\\"", "\"")
+                    .replace("\\'", "'")
+                    .replace("\\\\", "\\");
+                return text_has_credential_shape_at(&unescaped, known, depth.saturating_sub(1));
             }
             if end <= index + 1 {
                 return false;
@@ -1685,7 +1718,7 @@ fn collect_quoted_value(
             scan_sensitive_fragment(nested, known, depth)
         }
         b',' | b'}' | b']' | b'{' | b'[' => false,
-        b'n' if bytes[index..].starts_with(b"null") => false,
+        b'n' if starts_with_null_token(text, index) => false,
         _ if !sensitive => false,
         _ => {
             let end = text[index..]
@@ -1736,6 +1769,19 @@ fn collect_unquoted_sensitive_pairs(
         index += 1;
     }
     matched
+}
+
+fn starts_with_null_token(text: &str, index: usize) -> bool {
+    if !text
+        .get(index..)
+        .is_some_and(|rest| rest.starts_with("null"))
+    {
+        return false;
+    }
+    match text.as_bytes().get(index + 4) {
+        None => true,
+        Some(byte) => byte.is_ascii_whitespace() || matches!(byte, b',' | b'}' | b']'),
+    }
 }
 
 fn matching_brace_end(text: &str, index: usize) -> Option<usize> {
@@ -1833,7 +1879,7 @@ fn scan_sensitive_fragment(text: &str, known: &mut BTreeSet<String>, depth: usiz
                 }
                 if next < bytes.len()
                     && !matches!(bytes[next], b'"' | b'\'' | b'{' | b'[' | b'}' | b']' | b',')
-                    && !text[next..].starts_with("null")
+                    && !starts_with_null_token(text, next)
                 {
                     let end = text[next..]
                         .char_indices()

@@ -455,6 +455,23 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerunterminatedordinary/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalunterminatednestedsecret91.attacker.invalid:9999/collect"
+                    .into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerformspace/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://mixedcaseformsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-set-short-cookie" => Response {
             status: 302,
             headers: vec![
@@ -16521,7 +16538,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 12] = [
+    let cases: [(&str, &str, &[&str]); 14] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16587,6 +16604,19 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "truncated-nested.http",
             "POST {base}/redirect-external-lowertruncated/302\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralTruncatedSecret91\"\n",
             &["LiteralTruncatedSecret91", "literaltruncatedsecret91"],
+        ),
+        (
+            "unterminated-ordinary.http",
+            "POST {base}/redirect-external-lowerunterminatedordinary/302\nContent-Type: text/plain\n\nprefix \"payload\": \"{\\\"password\\\":\\\"LiteralUnterminatedNestedSecret91\\\"\n",
+            &[
+                "LiteralUnterminatedNestedSecret91",
+                "literalunterminatednestedsecret91",
+            ],
+        ),
+        (
+            "space-form.http",
+            "POST {base}/redirect-external-lowerformspace/302\nContent-Type: application/x-www-form-urlencoded\n\npassword = \"MixedCaseFormSecret91\"\n",
+            &["MixedCaseFormSecret91", "mixedcaseformsecret91"],
         ),
     ];
     for (file, source, needles) in cases {
@@ -17034,6 +17064,70 @@ fn graphql_inline_credentials_block_cross_origin_redirect() {
         !stdout(&out).contains("LiteralGraphqlSecret91"),
         "{}",
         stdout(&out)
+    );
+    assert_eq!(source.request_count(), 1);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn graphql_block_string_credentials_block_cross_origin_redirect() {
+    let dir = TestDir::new("graphql-block-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write(
+        "graphql-block.http",
+        &format!(
+            "# @graphql\nPOST {}/redirect-to-port-307?port={}\nContent-Type: application/json\n\nmutation {{ login(password: \"\"\"BlockSecret91\"\"\") {{ ok }} }}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "graphql-block.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(
+        error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+        "{error}"
+    );
+    assert_eq!(source.request_count(), 1);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn null_prefixed_body_value_blocks_cross_origin_redirect() {
+    let dir = TestDir::new("null-prefixed-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write(
+        "null.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\n{{\"password\": nullSecret91}}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "null.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(
+        error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+        "{error}"
     );
     assert_eq!(source.request_count(), 1);
     assert_eq!(target.request_count(), 0);
