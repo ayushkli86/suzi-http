@@ -239,6 +239,14 @@ fn route(req: &Recorded) -> Response {
             ],
             body: Vec::new(),
         },
+        "/redirect-external-lowerbody/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://lowercase-body-secret-91af.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         _ if path.starts_with("/redirect-external/") => {
             let status: u16 = path.trim_start_matches("/redirect-external/").parse().unwrap_or(302);
             Response {
@@ -15713,6 +15721,14 @@ Content-Type: application/json
 ###
 # @name plain-var
 GET {base}/redirect-external/302?token={{{{token}}}}
+
+###
+# @name ndjson
+POST {base}/redirect-external/302
+Content-Type: application/x-ndjson
+
+{{\"oauth2_token\":\"literal-ndjson-secret-75\"}}
+{{\"x\":1}}
 "
         ),
     );
@@ -15726,7 +15742,7 @@ GET {base}/redirect-external/302?token={{{{token}}}}
     );
     let doc = json(&out);
     let results = doc["results"].as_array().unwrap();
-    assert_eq!(results.len(), 4, "{doc}");
+    assert_eq!(results.len(), 5, "{doc}");
     for result in results {
         assert_eq!(result["status"], 302, "{result}");
         let error = result["error"].as_str().unwrap_or("");
@@ -15734,7 +15750,40 @@ GET {base}/redirect-external/302?token={{{{token}}}}
         assert!(error.contains("attacker.invalid:9999"), "{error}");
         assert!(!error.contains("redirect-query-secret-71"), "{error}");
     }
-    assert_eq!(server.request_count(), 4);
+    assert_eq!(server.request_count(), 5);
+}
+
+#[test]
+fn literal_body_credentials_are_redacted_from_blocked_redirect_errors() {
+    let dir = TestDir::new("literal-body-redirect-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "LowerCase-Body-Secret-91aF";
+    let lower = "lowercase-body-secret-91af";
+    dir.write(
+        "body.http",
+        &format!(
+            "POST {base}/redirect-external-lowerbody/302\nContent-Type: application/json\n\n{{\"password\":\"{secret}\"}}\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "body.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(error.contains("attacker.invalid:9999"), "{doc}");
+    for needle in [secret, lower] {
+        assert!(!error.contains(needle), "{error}");
+        assert!(!stdout(&out).contains(needle), "{}", stdout(&out));
+        assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
+    }
+    assert_eq!(server.request_count(), 1);
 }
 
 #[test]

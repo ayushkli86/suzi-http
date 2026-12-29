@@ -1360,12 +1360,9 @@ pub fn request_has_credentials(
     url: &str,
     headers: &[(String, String)],
     body: Option<&str>,
+    known: &mut BTreeSet<String>,
 ) -> bool {
-    let mut found = BTreeSet::new();
-    collect_request_credentials(url, headers, body, &mut found);
-    if !found.is_empty() {
-        return true;
-    }
+    collect_request_credentials(url, headers, body, known);
     if headers
         .iter()
         .any(|(name, _)| crate::import::is_sensitive_key(name))
@@ -1392,6 +1389,17 @@ fn text_has_credential_shape(text: &str) -> bool {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         return json_has_sensitive_value(&value);
     }
+    if text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| {
+            serde_json::from_str::<Value>(line.trim_end_matches(','))
+                .is_ok_and(|value| json_has_sensitive_value(&value))
+        })
+    {
+        return true;
+    }
     let form_pair = text.split(['&', '?']).any(|pair| {
         let Some((key, value)) = pair.split_once('=') else {
             return false;
@@ -1403,23 +1411,80 @@ fn text_has_credential_shape(text: &str) -> bool {
         let decoded = percent_decode(key);
         crate::import::is_sensitive_key(decoded.as_deref().unwrap_or(key))
     });
-    let quoted_pair = QUOTED_PAIR.captures_iter(text).any(|captures| {
-        crate::import::is_sensitive_key(&captures[1])
-            && captures
-                .get(2)
-                .or_else(|| captures.get(3))
-                .is_some_and(|value| {
-                    !value
-                        .as_str()
-                        .trim_matches(|ch| ch == '"' || ch == '\'')
-                        .is_empty()
-                })
-    });
     form_pair
-        || quoted_pair
+        || has_sensitive_quoted_pair(text)
         || SENSITIVE_FORM_PAIR
             .captures_iter(text)
             .any(|captures| !captures[1].is_empty())
+}
+
+fn has_sensitive_quoted_pair(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let quote = bytes[index];
+        if quote != b'"' && quote != b'\'' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        let mut escaped = false;
+        while end < bytes.len() {
+            match bytes[end] {
+                b'\\' if !escaped => escaped = true,
+                byte if byte == quote && !escaped => break,
+                _ => escaped = false,
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return false;
+        }
+        let key = &text[start..end];
+        let mut after = end + 1;
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if after < bytes.len()
+            && bytes[after] == b':'
+            && crate::import::is_sensitive_key(key)
+            && quoted_value_is_present(text, after + 1)
+        {
+            return true;
+        }
+        index = end + 1;
+    }
+    false
+}
+
+fn quoted_value_is_present(text: &str, start: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let Some(&first) = bytes.get(index) else {
+        return false;
+    };
+    match first {
+        b'"' | b'\'' => {
+            let mut end = index + 1;
+            let mut escaped = false;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'\\' if !escaped => escaped = true,
+                    byte if byte == first && !escaped => break,
+                    _ => escaped = false,
+                }
+                end += 1;
+            }
+            end > index + 1
+        }
+        b',' | b'}' | b']' => false,
+        b'n' if bytes[index..].starts_with(b"null") => false,
+        _ => true,
+    }
 }
 
 fn json_has_sensitive_value(value: &Value) -> bool {

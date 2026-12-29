@@ -293,7 +293,7 @@ fn resolve_message(
         Vec::new()
     };
     if mode == BodyMode::Live && !sensitive {
-        sensitive = crate::redact::request_has_credentials(&url, &headers, None);
+        sensitive = crate::redact::request_has_credentials(&url, &headers, None, known);
     }
 
     if let Some(path) = &request.directives.body_file {
@@ -339,9 +339,10 @@ fn resolve_message(
                         .resolve_inner(value, known)
                         .map_err(|err| (err, url.clone()))?;
                     sensitive |= value_sensitive;
-                    if mode == BodyMode::Live && !sensitive {
-                        sensitive = crate::import::is_sensitive_key(name)
-                            || crate::redact::request_has_credentials("", &[], Some(&resolved));
+                    if mode == BodyMode::Live {
+                        let field = format!("{name}={resolved}");
+                        sensitive |=
+                            crate::redact::request_has_credentials("", &[], Some(&field), known);
                     }
                     parts.push(ResolvedFormPart::Field {
                         name: name.clone(),
@@ -478,10 +479,9 @@ fn resolve_message(
     }
 
     if mode == BodyMode::Live
-        && !sensitive
         && let Some(body) = text_body.as_deref()
     {
-        sensitive = crate::redact::request_has_credentials("", &[], Some(body));
+        sensitive |= crate::redact::request_has_credentials("", &[], Some(body), known);
     }
 
     // A fixture has the response as JSON, so a replay needs no `.proto` file.
@@ -590,6 +590,9 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"session_id\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/x-ndjson\n\n{\"credentials\":\"literal-body-secret\"}\n{\"x\":1}\n",
+            "POST https://example.test/\nContent-Type: application/x-ndjson\n\n{\"oauth2_token\":\"literal-ndjson-secret\"}\n{\"x\":1}\n",
+            "POST https://example.test/\nContent-Type: application/x-ndjson\n\n{\"very_long_client_password\":\"literal-ndjson-secret\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"oauth2_token\":42}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"session_id\":\"literal-body-secret\",}\n",
             "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\naccessToken=literal-body-secret\n",
             "@token = plain-file-variable\nGET https://example.test/?token={{token}}\n",
