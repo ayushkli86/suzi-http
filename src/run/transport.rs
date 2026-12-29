@@ -84,7 +84,7 @@ pub(super) enum TargetSendError {
     },
     BlockedRedirect {
         status: Option<u16>,
-        message: String,
+        origin: String,
     },
     Cancelled,
 }
@@ -189,7 +189,7 @@ fn send_target_request(
         {
             return Err(TargetSendError::BlockedRedirect {
                 status: Some(status),
-                message: blocked_redirect_message(&origin),
+                origin,
             });
         }
         if attempt < attempts && is_retryable_status(status) {
@@ -469,10 +469,18 @@ pub(super) fn run_live_resolved(
                 elapsed = Duration::ZERO;
                 continue;
             }
-            Err(
-                TargetSendError::Final { status, message }
-                | TargetSendError::BlockedRedirect { status, message },
-            ) => {
+            Err(TargetSendError::Final { status, message }) => {
+                let mut result = base(resolved.url);
+                result.status = status;
+                result.duration_ms = elapsed.as_millis() as u64;
+                result.timing = timing;
+                collect_error_credentials(&message, known_values);
+                result.error = Some(message);
+                return Ok((result, None));
+            }
+            Err(TargetSendError::BlockedRedirect { status, origin }) => {
+                let origin = super::redirect::redact_origin_label(&origin, known_values);
+                let message = blocked_redirect_message(&origin);
                 let mut result = base(resolved.url);
                 result.status = status;
                 result.duration_ms = elapsed.as_millis() as u64;

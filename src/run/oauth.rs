@@ -12,7 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::body::ResolvedRequest;
-use super::redirect::{blocked_redirect_message, blocked_redirect_origin};
+use super::redirect::{blocked_redirect_message, blocked_redirect_origin, redact_origin_label};
 use crate::parser::{OAuthDirective, OAuthGrant};
 use crate::redact::{Redactor, collect_lowercased_values};
 use crate::vars::Vars;
@@ -918,6 +918,7 @@ fn acquire_oauth_token(
     timeout: Option<Duration>,
     known_values: &mut BTreeSet<String>,
 ) -> Result<OAuthTokenResponse, String> {
+    let _ = crate::redact::request_has_credentials(token_url, &[], Some(form_body), known_values);
     let mut builder = client
         .post(token_url)
         .header(
@@ -933,6 +934,7 @@ fn acquire_oauth_token(
         .map_err(|err| format!("OAuth token request failed: {err}"))?;
     cookie_jar.add_known_values(known_values);
     if let Some(origin) = blocked_redirect_origin(&response) {
+        let origin = redact_origin_label(&origin, known_values);
         let message = blocked_redirect_message(&origin);
         collect_lowercased_values(&message, known_values);
         return Err(Redactor::new(known_values.iter().cloned()).redact(&message));

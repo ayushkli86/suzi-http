@@ -601,6 +601,8 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npage=1;session_id=LiteralSemiBodySecret91\n",
             "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npage=1\nsession_id=LiteralLineBodySecret91\n",
             "GET https://example.test/?a=1;session_id=LiteralSemisSecret91\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"payload\":\"{\\\"password\\\":\\\"LiteralWrapSecret91\\\"}\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"LiteralFirstDup\",\"password\":\"LiteralSecondDup\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",
@@ -625,5 +627,21 @@ mod sensitivity_tests {
         ] {
             assert!(!resolve(source, &captures, &store), "{source}");
         }
+    }
+
+    #[test]
+    fn deeply_wrapped_json_string_credentials_are_sensitive() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let mut payload = r#"{"password":"LiteralDeepSecret91"}"#.to_string();
+        for _ in 0..5 {
+            payload = format!(
+                "{{\"payload\":{}}}",
+                serde_json::to_string(&payload).unwrap()
+            );
+        }
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/json\n\n{payload}\n");
+        assert!(resolve(&source, &captures, &store), "{source}");
     }
 }

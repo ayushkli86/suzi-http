@@ -239,6 +239,14 @@ fn route(req: &Recorded) -> Response {
             ],
             body: Vec::new(),
         },
+        "/oauth/token/redirect-literal-query" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literaltokensecret.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-external-lowerbody/302" => Response {
             status: 302,
             headers: vec![(
@@ -341,6 +349,52 @@ fn route(req: &Recorded) -> Response {
                 "Location".into(),
                 "http://literalsemissecret91.attacker.invalid:9999/collect".into(),
             )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerdeep/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literaldeepsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerwrap/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalwrapsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerfirstdup/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalfirstdup.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-short/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://abc.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-set-short-cookie" => Response {
+            status: 302,
+            headers: vec![
+                (
+                    "Location".into(),
+                    "http://abc.attacker.invalid:9999/collect".into(),
+                ),
+                (
+                    "Set-Cookie".into(),
+                    "sid=AbC; Path=/; HttpOnly".into(),
+                ),
+            ],
             body: Vec::new(),
         },
         "/redirect-external-lowerform/302" => Response {
@@ -16387,7 +16441,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 6] = [
+    let cases: [(&str, &str, &[&str]); 8] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16418,6 +16472,16 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "GET {base}/redirect-external-lowersemiquery/302?a=1;session_id=LiteralSemisSecret91\n",
             &["LiteralSemisSecret91", "literalsemissecret91"],
         ),
+        (
+            "prefixed-json.http",
+            "POST {base}/redirect-external-lowerwrap/302\nContent-Type: text/plain\n\nprefix {\"payload\":\"{\\\"password\\\":\\\"LiteralWrapSecret91\\\"}\"}\n",
+            &["LiteralWrapSecret91", "literalwrapsecret91"],
+        ),
+        (
+            "duplicate-keys.http",
+            "POST {base}/redirect-external-lowerfirstdup/302\nContent-Type: application/json\n\n{\"password\":\"LiteralFirstDup\",\"password\":\"LiteralSecondDup\"}\n",
+            &["LiteralFirstDup", "literalfirstdup"],
+        ),
     ];
     for (file, source, needles) in cases {
         let dir = TestDir::new("nested-delimited-redirect-redaction");
@@ -16445,6 +16509,127 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
         }
         assert_eq!(server.request_count(), 1, "{file}");
     }
+}
+
+#[test]
+fn deeply_wrapped_json_payload_is_blocked_and_redacted() {
+    let dir = TestDir::new("deep-wrapped-json-redirect");
+    let server = TestServer::start();
+    let base = server.base();
+    let mut payload = r#"{"password":"LiteralDeepSecret91"}"#.to_string();
+    for _ in 0..5 {
+        payload = format!(
+            "{{\"payload\":{}}}",
+            serde_json::to_string(&payload).unwrap()
+        );
+    }
+    dir.write(
+        "deep.http",
+        &format!(
+            "POST {base}/redirect-external-lowerdeep/302\nContent-Type: application/json\n\n{payload}\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "deep.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(error.contains("attacker.invalid:9999"), "{doc}");
+    for needle in ["LiteralDeepSecret91", "literaldeepsecret91"] {
+        assert!(!error.contains(needle), "{error}");
+        assert!(!stdout(&out).contains(needle), "{}", stdout(&out));
+        assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
+    }
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn oauth_literal_token_url_credentials_are_redacted_from_blocked_origin() {
+    let dir = TestDir::new("oauth-literal-token-url-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "oauth-literal.http",
+        &format!(
+            "# @oauth client_credentials {base}/oauth/token/redirect-literal-query?token=LiteralTokenSecret client_id=id client_secret=LongClientSecret99\nGET {base}/me\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "oauth-literal.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(error.contains("attacker.invalid:9999"), "{doc}");
+    for needle in ["LiteralTokenSecret", "literaltokensecret"] {
+        assert!(!error.contains(needle), "{error}");
+        assert!(!stdout(&out).contains(needle), "{}", stdout(&out));
+        assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
+    }
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn short_mixed_case_credentials_are_redacted_in_blocked_redirect_origins() {
+    let dir = TestDir::new("short-mixed-case-redirect-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(".suzi/secrets.local.toml", "[secrets]\nshort = \"AbC\"\n");
+    dir.write(
+        "short.http",
+        &format!(
+            "\
+GET {base}/redirect-external-short/302
+X-Api-Key: {{{{secret:short}}}}
+
+###
+GET {base}/redirect-set-short-cookie
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "short.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{doc}");
+    for result in results {
+        assert_eq!(result["status"], 302, "{result}");
+        let error = result["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(
+            error.contains("http://***.attacker.invalid:9999"),
+            "{error}"
+        );
+        assert!(!error.contains("http://abc.attacker.invalid"), "{error}");
+    }
+    assert!(
+        !stdout(&out).contains("abc.attacker.invalid"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        !stderr(&out).contains("abc.attacker.invalid"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(server.request_count(), 2);
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Redirect policy helpers for requests that carry credentials or captured values.
 
+use std::collections::BTreeSet;
+
 use crate::session::SessionCookieJar;
 use reqwest::blocking::Response;
 use url::{Host, Url};
@@ -66,6 +68,43 @@ fn origin_label(url: &Url) -> String {
     format!("{}://{authority}", url.scheme())
 }
 
+/// Redact known values from an origin label, matching case-insensitively without adding short
+/// lowercase strings to the run's global known values. Host parsing lowercases hostnames.
+pub(super) fn redact_origin_label(origin: &str, known_values: &BTreeSet<String>) -> String {
+    let mut needles: Vec<String> = known_values
+        .iter()
+        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    needles.dedup();
+    let mut redacted = origin.to_string();
+    for needle in &needles {
+        redacted = replace_case_insensitive(&redacted, needle);
+    }
+    redacted
+}
+
+fn replace_case_insensitive(haystack: &str, needle_lower: &str) -> String {
+    let lower = haystack.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    let mut pos = 0;
+    while let Some(offset) = lower[pos..].find(needle_lower) {
+        let start = pos + offset;
+        out.push_str(&haystack[last..start]);
+        out.push_str("***");
+        last = start + needle_lower.len();
+        pos = last;
+    }
+    if last == 0 {
+        return haystack.to_string();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
 pub(super) fn blocked_redirect_message(origin: &str) -> String {
     format!(
         "blocked redirect to `{origin}` because this request carries sensitive values or transport credentials (such as session cookies or a client certificate identity); review the request's secrets, captures, session, and client-certificate settings, or send it directly to the trusted origin"
@@ -108,6 +147,15 @@ mod tests {
         for status in [300, 304, 305, 306] {
             assert!(!followed_redirect_status(status), "{status}");
         }
+    }
+
+    #[test]
+    fn origin_label_redacts_short_known_values_case_insensitively() {
+        let known = BTreeSet::from(["AbC".to_string()]);
+        assert_eq!(
+            redact_origin_label("http://abc.attacker.invalid:9999", &known),
+            "http://***.attacker.invalid:9999"
+        );
     }
 
     #[test]

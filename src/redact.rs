@@ -1412,20 +1412,18 @@ fn insert_url_credential(value: &str, known: &mut BTreeSet<String>) {
     }
 }
 
-const MAX_CREDENTIAL_NESTING: usize = 4;
-
 fn text_has_credential_shape(text: &str, known: &mut BTreeSet<String>) -> bool {
-    text_has_credential_shape_at(text, known, MAX_CREDENTIAL_NESTING)
+    text_has_credential_shape_at(text, known, text.len().max(1))
 }
 
 fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth: usize) -> bool {
-    if let Ok(value) = serde_json::from_str::<Value>(text) {
-        return collect_json_sensitive_values(&value, known, depth);
+    if let Some(matched) = scan_request_json(text, known, depth) {
+        return matched;
     }
     let mut matched = false;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if let Ok(value) = serde_json::from_str::<Value>(line.trim_end_matches(',')) {
-            matched |= collect_json_sensitive_values(&value, known, depth);
+        if let Some(line_matched) = scan_request_json(line.trim_end_matches(','), known, depth) {
+            matched |= line_matched;
         }
     }
     for pair in text.split(['&', '?', ';', '\n', '\r']) {
@@ -1448,14 +1446,123 @@ fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth:
             }
         }
     }
-    let quoted = collect_sensitive_quoted_pairs(text, known);
+    let quoted = collect_sensitive_quoted_pairs(text, known, depth.saturating_sub(1));
     let form_pattern = SENSITIVE_FORM_PAIR
         .captures_iter(text)
         .any(|captures| !captures[1].is_empty());
     matched || quoted || form_pattern
 }
 
-fn collect_sensitive_quoted_pairs(text: &str, known: &mut BTreeSet<String>) -> bool {
+/// Scan valid JSON with a streaming visitor so duplicate keys and every array element are visited.
+fn scan_request_json(text: &str, known: &mut BTreeSet<String>, depth: usize) -> Option<bool> {
+    let mut found = BTreeSet::new();
+    let mut source = serde_json::Deserializer::from_str(text);
+    let scan = RequestJsonScan {
+        sensitive: false,
+        depth,
+        known: &mut found,
+    };
+    let matched = scan.deserialize(&mut source).ok()?;
+    if source.end().is_err() {
+        return None;
+    }
+    known.append(&mut found);
+    Some(matched)
+}
+
+struct RequestJsonScan<'a> {
+    sensitive: bool,
+    depth: usize,
+    known: &'a mut BTreeSet<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for RequestJsonScan<'_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RequestJsonScan<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
+        if self.sensitive {
+            insert_credential(if value { "true" } else { "false" }, self.known);
+        }
+        Ok(self.sensitive)
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<bool, E> {
+        if self.sensitive {
+            insert_credential(&value.to_string(), self.known);
+        }
+        Ok(self.sensitive)
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<bool, E> {
+        if self.sensitive {
+            insert_credential(&value.to_string(), self.known);
+        }
+        Ok(self.sensitive)
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<bool, E> {
+        if self.sensitive {
+            insert_credential(&value.to_string(), self.known);
+        }
+        Ok(self.sensitive)
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<bool, E> {
+        let mut matched = false;
+        if self.sensitive && !text.is_empty() {
+            matched = true;
+            insert_credential(text, self.known);
+        }
+        if self.depth > 0 && !text.is_empty() {
+            matched |= text_has_credential_shape_at(text, self.known, self.depth - 1);
+        }
+        Ok(matched)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<bool, A::Error> {
+        let mut matched = false;
+        while let Some(item) = items.next_element_seed(RequestJsonScan {
+            sensitive: self.sensitive,
+            depth: self.depth,
+            known: &mut *self.known,
+        })? {
+            matched |= item;
+        }
+        Ok(matched)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<bool, A::Error> {
+        let mut matched = false;
+        while let Some(key) = entries.next_key::<Cow<'de, str>>()? {
+            let sensitive = self.sensitive || crate::import::is_sensitive_key(&key);
+            let value = entries.next_value_seed(RequestJsonScan {
+                sensitive,
+                depth: self.depth,
+                known: &mut *self.known,
+            })?;
+            matched |= value;
+        }
+        Ok(matched)
+    }
+}
+
+fn collect_sensitive_quoted_pairs(text: &str, known: &mut BTreeSet<String>, depth: usize) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0;
     let mut matched = false;
@@ -1485,15 +1592,22 @@ fn collect_sensitive_quoted_pairs(text: &str, known: &mut BTreeSet<String>) -> b
         while after < bytes.len() && bytes[after].is_ascii_whitespace() {
             after += 1;
         }
-        if after < bytes.len() && bytes[after] == b':' && crate::import::is_sensitive_key(key) {
-            matched |= collect_quoted_value(text, after + 1, known);
+        if after < bytes.len() && bytes[after] == b':' {
+            let sensitive = crate::import::is_sensitive_key(key);
+            matched |= collect_quoted_value(text, after + 1, sensitive, known, depth);
         }
         index = end + 1;
     }
     matched
 }
 
-fn collect_quoted_value(text: &str, start: usize, known: &mut BTreeSet<String>) -> bool {
+fn collect_quoted_value(
+    text: &str,
+    start: usize,
+    sensitive: bool,
+    known: &mut BTreeSet<String>,
+    depth: usize,
+) -> bool {
     let bytes = text.as_bytes();
     let mut index = start;
     while index < bytes.len() && bytes[index].is_ascii_whitespace() {
@@ -1524,11 +1638,19 @@ fn collect_quoted_value(text: &str, start: usize, known: &mut BTreeSet<String>) 
             } else {
                 raw.replace("\\'", "'").replace("\\\\", "\\")
             };
-            insert_credential(&value, known);
-            true
+            let mut matched = false;
+            if sensitive && !value.is_empty() {
+                matched = true;
+                insert_credential(&value, known);
+            }
+            if depth > 0 && !value.is_empty() {
+                matched |= text_has_credential_shape_at(&value, known, depth - 1);
+            }
+            matched
         }
         b',' | b'}' | b']' | b'{' | b'[' => false,
         b'n' if bytes[index..].starts_with(b"null") => false,
+        _ if !sensitive => false,
         _ => {
             let end = text[index..]
                 .char_indices()
@@ -1543,70 +1665,6 @@ fn collect_quoted_value(text: &str, start: usize, known: &mut BTreeSet<String>) 
                 true
             }
         }
-    }
-}
-
-fn collect_json_sensitive_values(
-    value: &Value,
-    known: &mut BTreeSet<String>,
-    depth: usize,
-) -> bool {
-    match value {
-        Value::Object(map) => {
-            let mut matched = false;
-            for (key, nested) in map {
-                if crate::import::is_sensitive_key(key) && value_is_present(nested) {
-                    matched = true;
-                    register_sensitive_json_value(nested, known);
-                }
-                matched |= collect_json_sensitive_values(nested, known, depth);
-            }
-            matched
-        }
-        Value::Array(items) => {
-            let mut matched = false;
-            for item in items {
-                matched |= collect_json_sensitive_values(item, known, depth);
-            }
-            matched
-        }
-        Value::String(text) if depth > 0 => text_has_credential_shape_at(text, known, depth - 1),
-        _ => false,
-    }
-}
-
-fn register_sensitive_json_value(value: &Value, known: &mut BTreeSet<String>) {
-    match value {
-        Value::String(text) => {
-            insert_credential(text, known);
-        }
-        Value::Number(number) => {
-            insert_credential(&number.to_string(), known);
-        }
-        Value::Bool(flag) => {
-            insert_credential(if *flag { "true" } else { "false" }, known);
-        }
-        Value::Array(items) => {
-            for item in items {
-                register_sensitive_json_value(item, known);
-            }
-        }
-        Value::Object(map) => {
-            for nested in map.values() {
-                register_sensitive_json_value(nested, known);
-            }
-        }
-        Value::Null => {}
-    }
-}
-
-fn value_is_present(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-        _ => true,
     }
 }
 

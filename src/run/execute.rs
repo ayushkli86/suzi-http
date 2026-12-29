@@ -451,17 +451,6 @@ fn execute_request(
                 // no explicit secret: reqwest may attach a client identity.
                 resolved.sensitive |= ctx.client_identity.is_some();
                 let oauth_sensitive = oauth.is_some();
-                if oauth_sensitive {
-                    ensure_client(
-                        &mut state.clients,
-                        DEFAULT_REDIRECTS,
-                        true,
-                        ctx.timeout_secs,
-                        ctx.cacerts,
-                        ctx.client_identity,
-                        &state.cookie_jar,
-                    )?;
-                }
                 ensure_client(
                     &mut state.clients,
                     redirect_limit,
