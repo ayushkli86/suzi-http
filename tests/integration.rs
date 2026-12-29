@@ -309,6 +309,9 @@ fn route(req: &Recorded) -> Response {
             headers: vec![("Location".into(), "/redirect-external/302".into())],
             body: Vec::new(),
         },
+        "/capture-lowercase" => {
+            json_response(200, r#"{"token":"LowerCase-Body-Secret-91aF"}"#)
+        }
         "/collect" => json_response(200, "redirect reached"),
         "/oauth/token/denied" => json_response(
             400,
@@ -15757,6 +15760,10 @@ Content-Type: application/json
 # @name bearer-header
 GET {base}/redirect-external/302
 X-Trace: Bearer raw-redirect-bearer-76
+
+###
+# @name session-query
+GET {base}/redirect-external/302?session_id=literal-session-secret-91
 "
         ),
     );
@@ -15770,7 +15777,7 @@ X-Trace: Bearer raw-redirect-bearer-76
     );
     let doc = json(&out);
     let results = doc["results"].as_array().unwrap();
-    assert_eq!(results.len(), 7, "{doc}");
+    assert_eq!(results.len(), 8, "{doc}");
     for result in results {
         assert_eq!(result["status"], 302, "{result}");
         let error = result["error"].as_str().unwrap_or("");
@@ -15778,7 +15785,23 @@ X-Trace: Bearer raw-redirect-bearer-76
         assert!(error.contains("attacker.invalid:9999"), "{error}");
         assert!(!error.contains("redirect-query-secret-71"), "{error}");
     }
-    assert_eq!(server.request_count(), 7);
+    let session_query = results
+        .iter()
+        .find(|result| result["name"] == "session-query")
+        .unwrap();
+    assert!(
+        session_query["url"]
+            .as_str()
+            .unwrap()
+            .contains("session_id=***"),
+        "{session_query}"
+    );
+    assert!(
+        !stdout(&out).contains("literal-session-secret-91"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(server.request_count(), 8);
 }
 
 #[test]
@@ -16069,7 +16092,7 @@ fn literal_header_and_form_credentials_are_redacted_from_blocked_redirect_errors
     for (file, source, secret, lower) in [
         (
             "header.http",
-            "GET {base}/redirect-external-lowerheader/302\nX-Password: LowerCase-Header-Secret-91aF\n",
+            "GET {base}/redirect-external-lowerheader/302?x={{secret:api}}\nX-Password: LowerCase-Header-Secret-91aF\n",
             "LowerCase-Header-Secret-91aF",
             "lowercase-header-secret-91af",
         ),
@@ -16081,6 +16104,10 @@ fn literal_header_and_form_credentials_are_redacted_from_blocked_redirect_errors
         ),
     ] {
         let dir = TestDir::new("literal-header-form-redirect-redaction");
+        dir.write(
+            ".suzi/secrets.local.toml",
+            "[secrets]\napi = \"url-secret-77\"\n",
+        );
         let server = TestServer::start();
         let base = server.base();
         dir.write(file, &source.replace("{base}", &base));
@@ -16103,6 +16130,111 @@ fn literal_header_and_form_credentials_are_redacted_from_blocked_redirect_errors
         }
         assert_eq!(server.request_count(), 1);
     }
+}
+
+#[test]
+fn file_bodies_block_cross_origin_redirects() {
+    let dir = TestDir::new("file-body-redirects");
+    let server = TestServer::start();
+    let base = server.base();
+    let file_body_secret = "file-body-redirect-secret-81";
+    dir.write("payload.bin", file_body_secret);
+    dir.write(
+        "file-bodies.http",
+        &format!(
+            "\
+# @name body-file
+# @body-file payload.bin
+POST {base}/redirect-external/302
+
+###
+# @name form-file
+# @form-file upload=payload.bin
+POST {base}/redirect-external/302
+
+###
+# @name body-file-and-secret
+# @body-file payload.bin
+POST {base}/redirect-external/302?x={{{{secret:api}}}}
+"
+        ),
+    );
+    dir.write(
+        ".suzi/secrets.local.toml",
+        "[secrets]\napi = \"url-secret-78\"\n",
+    );
+    let out = suzi(dir.path(), &["run", "file-bodies.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "{doc}");
+    for result in results {
+        assert_eq!(result["status"], 302, "{result}");
+        let error = result["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(error.contains("attacker.invalid:9999"), "{error}");
+    }
+    assert_eq!(server.request_count(), 3);
+    assert!(!stdout(&out).contains(file_body_secret), "{}", stdout(&out));
+}
+
+#[test]
+fn captured_values_are_redacted_in_blocked_redirect_errors_with_jobs() {
+    let dir = TestDir::new("jobs-capture-redirect-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    let captured = "LowerCase-Body-Secret-91aF";
+    let lower = "lowercase-body-secret-91af";
+    dir.write(
+        "capture.http",
+        &format!(
+            "\
+# @name capture
+# @capture token = jsonpath $.token
+# @assert status == 200
+GET {base}/capture-lowercase
+
+###
+# @name redirect
+# @assert status == 200
+POST {base}/redirect-external-lowerbody/302
+Content-Type: application/json
+
+{{\"password\":\"{{{{token}}}}\"}}
+"
+        ),
+    );
+    let out = suzi(
+        dir.path(),
+        &["run", "capture.http", "--jobs", "2", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{doc}");
+    assert_eq!(results[0]["status"], 200, "{doc}");
+    assert_eq!(results[1]["status"], 302, "{doc}");
+    let error = results[1]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(error.contains("attacker.invalid:9999"), "{error}");
+    for needle in [captured, lower] {
+        assert!(!error.contains(needle), "{error}");
+        assert!(!stdout(&out).contains(needle), "{}", stdout(&out));
+        assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
+    }
+    assert_eq!(server.request_count(), 2);
 }
 
 #[test]

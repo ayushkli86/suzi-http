@@ -132,6 +132,7 @@ impl RequestState {
 struct Handoff {
     captures: BTreeMap<String, String>,
     cookies: Vec<crate::session::ReceivedCookie>,
+    known_values: BTreeSet<String>,
 }
 
 /// Warnings for assertions with variables that will not replay like the live response. They are
@@ -1124,6 +1125,9 @@ pub fn run_file_groups_with_cancel(
                 for handoff in needs[index].iter().filter_map(|need| handoffs[*need].get()) {
                     state.captures.extend(handoff.captures.clone());
                     state.cookie_jar.inherit(&handoff.cookies);
+                    state
+                        .known_values
+                        .extend(handoff.known_values.iter().cloned());
                 }
                 // An inherited value this request replaces but does not use may be out of date, and
                 // must not be handed on as its own if its capture fails.
@@ -1139,8 +1143,12 @@ pub fn run_file_groups_with_cancel(
                 let mut captures = std::mem::take(&mut state.captures);
                 captures.retain(|name, _| provides.contains(name));
                 let cookies = state.cookie_jar.take_received();
-                let _ = handoffs[index].set(Handoff { captures, cookies });
                 let known = std::mem::take(&mut state.known_values);
+                let _ = handoffs[index].set(Handoff {
+                    captures,
+                    cookies,
+                    known_values: known.clone(),
+                });
                 // reqwest may still be finishing a timed-out request in the background, where a late
                 // Set-Cookie would land in the next request's jar, so only reuse after a response.
                 if result.response.is_some() {

@@ -1366,28 +1366,47 @@ pub fn request_has_credentials(
     let mut matched = collect_request_credentials(url, headers, body, known);
     let sensitive_header = headers.iter().any(|(name, value)| {
         if crate::import::is_sensitive_key(name) {
-            matched |= insert_credential(value, known);
+            matched |= insert_header_credential(name, value, known);
             true
         } else {
             false
         }
     });
-    if matched || sensitive_header || url_has_sensitive_parts(url) {
+    if matched || sensitive_header || url_has_sensitive_parts(url, known) {
         return true;
     }
     body.is_some_and(|text| text_has_credential_shape(text, known))
 }
 
-fn url_has_sensitive_parts(url: &str) -> bool {
+fn url_has_sensitive_parts(url: &str, known: &mut BTreeSet<String>) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
+    let mut matched = false;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return true;
+        matched = true;
+        insert_credential(parsed.username(), known);
+        if let Some(password) = parsed.password() {
+            insert_credential(password, known);
+        }
     }
-    parsed
-        .query_pairs()
-        .any(|(name, _)| crate::import::is_sensitive_key(name.as_ref()))
+    for pair in parsed.query().unwrap_or("").split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_key = percent_decode(raw_key).unwrap_or_else(|| raw_key.to_string());
+        if crate::import::is_sensitive_key(&decoded_key) {
+            matched = true;
+            if !raw_value.is_empty() {
+                insert_credential(raw_value, known);
+                if let Some(decoded) = percent_decode(raw_value) {
+                    insert_credential(&decoded, known);
+                }
+            }
+        }
+    }
+    matched
 }
 
 fn text_has_credential_shape(text: &str, known: &mut BTreeSet<String>) -> bool {
@@ -1693,6 +1712,34 @@ fn insert_basic_credential(token: &str, known: &mut BTreeSet<String>) -> bool {
     known.insert(token.to_string());
     insert_generic_secret(password, known);
     true
+}
+
+/// Add the value of a sensitive header without hiding the scheme word of an Authorization value.
+fn insert_header_credential(name: &str, value: &str, known: &mut BTreeSet<String>) -> bool {
+    if name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+    {
+        let trimmed = value.trim();
+        let credential = trimmed
+            .split_once(char::is_whitespace)
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or(trimmed);
+        return insert_generic_secret(credential, known);
+    }
+    if name.eq_ignore_ascii_case("cookie") {
+        let mut matched = false;
+        for pair in value.split(';') {
+            if let Some((_, cookie_value)) = pair.trim().split_once('=') {
+                let cookie_value = cookie_value.trim().trim_matches('"');
+                if !cookie_value.is_empty() {
+                    insert_cookie_value(cookie_value, known);
+                    matched = true;
+                }
+            }
+        }
+        return matched;
+    }
+    insert_generic_secret(value, known)
 }
 
 /// Add the value of a sensitive key, and the part after an authorization scheme.

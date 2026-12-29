@@ -292,8 +292,8 @@ fn resolve_message(
     } else {
         Vec::new()
     };
-    if mode == BodyMode::Live && !sensitive {
-        sensitive = crate::redact::request_has_credentials(&url, &headers, None, known);
+    if mode == BodyMode::Live {
+        sensitive |= crate::redact::request_has_credentials(&url, &headers, None, known);
     }
 
     if let Some(path) = &request.directives.body_file {
