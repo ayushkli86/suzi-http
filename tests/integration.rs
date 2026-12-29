@@ -15295,6 +15295,138 @@ fn sensitive_redirects_block_cross_origin_for_all_redirect_statuses_and_payload_
 }
 
 #[test]
+fn stored_session_cookies_protect_cross_origin_redirects() {
+    let dir = TestDir::new("stored-cookie-redirect");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "cookie-redirect.http",
+        &format!(
+            "\
+# @name login
+POST {base}/session-login
+Content-Type: application/json
+
+{{}}
+###
+# @name protected-redirect
+GET {base}/redirect-external/302
+"
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "cookie-redirect.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    assert_eq!(doc["results"][1]["status"], 302, "{doc}");
+    let error = doc["results"][1]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(error.contains("attacker.invalid:9999"), "{doc}");
+    assert!(
+        !stdout(&out).contains("cookie-secret-5a7c"),
+        "{}",
+        stdout(&out)
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].headers.get("cookie").map(String::as_str),
+        Some("sid=cookie-secret-5a7c")
+    );
+}
+
+#[test]
+fn configured_client_identity_protects_cross_origin_redirects() {
+    let dir = TestDir::new("mtls-cross-origin-redirect");
+    let server = TlsServer::start_mtls();
+    dir.write("ca.pem", &server.ca_pem);
+    dir.write("client.pem", server.client_cert_pem());
+    dir.write("client.key", server.client_key_pem());
+    dir.write(
+        "client-identity-redirect.http",
+        &format!("GET https://{}/redirect-external/302\n", server.addr),
+    );
+
+    let out = suzi(
+        dir.path(),
+        &[
+            "run",
+            "client-identity-redirect.http",
+            "--cacert",
+            "ca.pem",
+            "--client-cert",
+            "client.pem",
+            "--client-key",
+            "client.key",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(error.contains("attacker.invalid:9999"), "{doc}");
+    assert_eq!(
+        server.request_count(),
+        1,
+        "the protected request should reach the mTLS server once"
+    );
+}
+
+#[test]
+fn sensitive_zero_redirect_limit_returns_the_original_response() {
+    let dir = TestDir::new("sensitive-zero-redirect-limit");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "redirect-zero-secret-31af";
+    dir.write(
+        ".suzi/secrets.local.toml",
+        &format!("[secrets]\napi = \"{secret}\"\n"),
+    );
+    dir.write(
+        "zero.http",
+        &format!("# @redirects 0\nGET {base}/redirect-external/302?token={{{{secret:api}}}}\n"),
+    );
+
+    let out = suzi(dir.path(), &["run", "zero.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 302, "{doc}");
+    assert!(doc["results"][0]["error"].is_null(), "{doc}");
+    assert_eq!(
+        doc["results"][0]["response"]["headers"]["location"],
+        "http://attacker.invalid:9999/collect?redirect-query-secret-71",
+        "{doc}"
+    );
+    assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
+    assert_eq!(
+        server.request_count(),
+        1,
+        "zero redirects must not follow Location"
+    );
+}
+
+#[test]
 fn sensitive_same_origin_redirects_still_work_without_referer() {
     let dir = TestDir::new("sensitive-same-origin-redirect");
     let server = TestServer::start();

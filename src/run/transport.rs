@@ -122,6 +122,7 @@ fn send_target_request(
     download: Option<DownloadSpec<'_>>,
     record: bool,
     skip_unauthorized_body: bool,
+    redirects_enabled: bool,
     mut stream: Option<&mut StreamRead<'_>>,
     timing: &mut Option<RequestTiming>,
 ) -> Result<TargetResponse, TargetSendError> {
@@ -176,6 +177,7 @@ fn send_target_request(
         let phases = timing.insert(client.timing(started, received, &response));
         let status = response.status().as_u16();
         if resolved.sensitive
+            && redirects_enabled
             && let Some(origin) = blocked_redirect_origin(&response)
         {
             return Err(TargetSendError::Final {
@@ -436,6 +438,11 @@ pub(super) fn run_live_resolved(
                 download_spec,
                 record,
                 can_refresh_401,
+                request
+                    .directives
+                    .redirects
+                    .unwrap_or(super::client::DEFAULT_REDIRECTS)
+                    > 0,
                 stream_ctx.as_mut(),
                 &mut timing,
             )

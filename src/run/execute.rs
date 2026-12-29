@@ -440,9 +440,13 @@ fn execute_request(
                 )?;
                 (result, (complete && ctx.record_fixtures).then(Vec::new))
             }
-            Ok((resolved, oauth, request)) => {
+            Ok((mut resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
+                // Transport-level credentials are sensitive even when the request template has
+                // no explicit secret: reqwest may attach stored cookies or a client identity.
+                resolved.sensitive |=
+                    ctx.client_identity.is_some() || !state.cookie_jar.snapshot().is_empty();
                 let oauth_sensitive = oauth.is_some();
                 ensure_client(
                     &mut state.clients,
