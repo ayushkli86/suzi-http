@@ -1370,6 +1370,25 @@ pub fn request_has_credentials(
     matched || sensitive_header || sensitive_url
 }
 
+/// Register live file-body text so credentials or plain secrets echoed in output are redacted.
+pub fn register_file_body_bytes(bytes: &[u8], known: &mut BTreeSet<String>) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let _ = request_has_credentials("", &[], Some(text), known);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    known.insert(trimmed.to_string());
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.is_empty() {
+            known.insert(line.to_string());
+        }
+    }
+}
+
 fn url_has_sensitive_parts(url: &str, known: &mut BTreeSet<String>) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
@@ -1412,11 +1431,13 @@ fn text_has_credential_shape(text: &str, known: &mut BTreeSet<String>) -> bool {
 
 fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth: usize) -> bool {
     let mut matched = scan_existing_body_patterns(text, known);
-    if let Some(json_matched) = scan_request_json(text, known, depth) {
+    if let Some(json_matched) = scan_request_json(text, known, depth, false) {
         return matched || json_matched;
     }
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        if let Some(line_matched) = scan_request_json(line.trim_end_matches(','), known, depth) {
+        if let Some(line_matched) =
+            scan_request_json(line.trim_end_matches(','), known, depth, false)
+        {
             matched |= line_matched;
         }
     }
@@ -1448,11 +1469,16 @@ fn text_has_credential_shape_at(text: &str, known: &mut BTreeSet<String>, depth:
 }
 
 /// Scan valid JSON with a streaming visitor so duplicate keys and every array element are visited.
-fn scan_request_json(text: &str, known: &mut BTreeSet<String>, depth: usize) -> Option<bool> {
+fn scan_request_json(
+    text: &str,
+    known: &mut BTreeSet<String>,
+    depth: usize,
+    initial_sensitive: bool,
+) -> Option<bool> {
     let mut found = BTreeSet::new();
     let mut source = serde_json::Deserializer::from_str(text);
     let scan = RequestJsonScan {
-        sensitive: false,
+        sensitive: initial_sensitive,
         depth,
         known: &mut found,
     };
@@ -1642,6 +1668,16 @@ fn collect_quoted_value(
             }
             matched
         }
+        b'{' | b'[' if sensitive => {
+            let Some(end) = matching_brace_end(text, index) else {
+                return false;
+            };
+            let nested = &text[index..=end];
+            if let Some(matched) = scan_request_json(nested, known, depth.saturating_sub(1), true) {
+                return matched;
+            }
+            text_has_credential_shape_at(nested, known, depth.saturating_sub(1))
+        }
         b',' | b'}' | b']' | b'{' | b'[' => false,
         b'n' if bytes[index..].starts_with(b"null") => false,
         _ if !sensitive => false,
@@ -1660,6 +1696,47 @@ fn collect_quoted_value(
             }
         }
     }
+}
+
+fn matching_brace_end(text: &str, index: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let open = *bytes.get(index)?;
+    let close = match open {
+        b'{' => b'}',
+        b'[' => b']',
+        _ => return None,
+    };
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut cursor = index + 1;
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if let Some(current) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == current {
+                quote = None;
+            }
+            cursor += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            byte if byte == open => depth += 1,
+            byte if byte == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(cursor);
+                }
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
 }
 
 /// Add a cookie value together with its unquoted and percent-decoded forms.

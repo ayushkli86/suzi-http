@@ -391,6 +391,46 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerfilejson/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalfilebodysecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerfileplain/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalfileplainsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerfileform/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalfileformsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerprefixednested/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalprefixednestedsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerprefixedarray/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalprefixedarraysecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-set-short-cookie" => Response {
             status: 302,
             headers: vec![
@@ -16457,7 +16497,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 8] = [
+    let cases: [(&str, &str, &[&str]); 10] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16497,6 +16537,22 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "duplicate-keys.http",
             "POST {base}/redirect-external-lowerfirstdup/302\nContent-Type: application/json\n\n{\"password\":\"LiteralFirstDup\",\"password\":\"LiteralSecondDup\"}\n",
             &["LiteralFirstDup", "literalfirstdup"],
+        ),
+        (
+            "prefixed-nested.http",
+            "POST {base}/redirect-external-lowerprefixednested/302\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralPrefixedNestedSecret91\"}}\n",
+            &[
+                "LiteralPrefixedNestedSecret91",
+                "literalprefixednestedsecret91",
+            ],
+        ),
+        (
+            "prefixed-array.http",
+            "POST {base}/redirect-external-lowerprefixedarray/302\nContent-Type: text/plain\n\nprefix {\"password\": [\"LiteralPrefixedArraySecret91\"]}\n",
+            &[
+                "LiteralPrefixedArraySecret91",
+                "literalprefixedarraysecret91",
+            ],
         ),
     ];
     for (file, source, needles) in cases {
@@ -16751,6 +16807,72 @@ X-Api-Key: OtherSecret-99
     assert!(!error.contains("abcdefgh"), "{error}");
     assert!(!stdout(&out).contains("abcdefgh"), "{}", stdout(&out));
     assert!(!stderr(&out).contains("abcdefgh"), "{}", stderr(&out));
+}
+
+#[test]
+fn file_body_contents_are_redacted_from_blocked_redirect_errors() {
+    let cases = [
+        (
+            "json-body.http",
+            "payload.json",
+            r#"{"password":"LiteralFileBodySecret91"}"#,
+            "# @body-file payload.json\nPOST {base}/redirect-external-lowerfilejson/302\n",
+            "LiteralFileBodySecret91",
+            "literalfilebodysecret91",
+        ),
+        (
+            "plain-body.http",
+            "payload.txt",
+            "LiteralFilePlainSecret91",
+            "# @body-file payload.txt\nPOST {base}/redirect-external-lowerfileplain/302\n",
+            "LiteralFilePlainSecret91",
+            "literalfileplainsecret91",
+        ),
+        (
+            "form-file.http",
+            "payload.txt",
+            r#"{"password":"LiteralFileFormSecret91"}"#,
+            "# @form-file upload=payload.txt\nPOST {base}/redirect-external-lowerfileform/302\n",
+            "LiteralFileFormSecret91",
+            "literalfileformsecret91",
+        ),
+    ];
+    for (request_file, payload_file, payload, source, secret, lower) in cases {
+        let dir = TestDir::new("file-body-redirect-redaction");
+        let server = TestServer::start();
+        let base = server.base();
+        dir.write(payload_file, payload);
+        dir.write(request_file, &source.replace("{base}", &base));
+        let out = suzi(dir.path(), &["run", request_file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{request_file}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{request_file}: {doc}");
+        assert!(
+            error.contains("attacker.invalid:9999"),
+            "{request_file}: {doc}"
+        );
+        for needle in [secret, lower] {
+            assert!(!error.contains(needle), "{request_file}: {error}");
+            assert!(
+                !stdout(&out).contains(needle),
+                "{request_file}: {}",
+                stdout(&out)
+            );
+            assert!(
+                !stderr(&out).contains(needle),
+                "{request_file}: {}",
+                stderr(&out)
+            );
+        }
+        assert_eq!(server.request_count(), 1, "{request_file}");
+    }
 }
 
 #[test]

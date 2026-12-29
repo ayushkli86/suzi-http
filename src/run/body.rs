@@ -310,6 +310,7 @@ fn resolve_message(
                 sensitive = true;
                 let bytes = read_confined_file(base_dir, path, "body file")
                     .map_err(|err| (err, url.clone()))?;
+                crate::redact::register_file_body_bytes(&bytes, known);
                 body = Some(bytes);
             }
             BodyMode::DryRun => {
@@ -358,6 +359,7 @@ fn resolve_message(
                         BodyMode::Live => {
                             let bytes = read_confined_file(base_dir, path, "form file")
                                 .map_err(|err| (err, url.clone()))?;
+                            crate::redact::register_file_body_bytes(&bytes, known);
                             let size = bytes.len() as u64;
                             (Some(bytes), size)
                         }
@@ -604,6 +606,8 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"payload\":\"{\\\"password\\\":\\\"LiteralWrapSecret91\\\"}\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"LiteralFirstDup\",\"password\":\"LiteralSecondDup\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"note\":\"Bearer\\u0020rawbodysecret91\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": {\"value\": \"LiteralPrefixedNestedSecret91\"}}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": [\"LiteralPrefixedArraySecret91\"]}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",
