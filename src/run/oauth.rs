@@ -920,7 +920,14 @@ fn acquire_oauth_token(
     timeout: Option<Duration>,
     known_values: &mut BTreeSet<String>,
 ) -> Result<OAuthTokenResponse, String> {
-    let _ = crate::redact::request_has_credentials(token_url, &[], Some(form_body), known_values);
+    let mut literals = BTreeSet::new();
+    let _ = crate::redact::request_has_credentials(
+        token_url,
+        &[],
+        Some(form_body),
+        known_values,
+        &mut literals,
+    );
     let mut builder = client
         .post(token_url)
         .header(
@@ -936,7 +943,9 @@ fn acquire_oauth_token(
         .map_err(|err| format!("OAuth token request failed: {err}"))?;
     cookie_jar.add_known_values(known_values);
     if let Some(origin) = blocked_redirect_origin(&response) {
-        let origin = redact_known_case_insensitive(&origin, known_values);
+        let mut origin_values = known_values.clone();
+        origin_values.extend(literals.iter().cloned());
+        let origin = redact_known_case_insensitive(&origin, &origin_values);
         let message = blocked_redirect_message(&origin);
         collect_lowercased_values(&message, known_values);
         return Err(Redactor::new(known_values.iter().cloned()).redact(&message));

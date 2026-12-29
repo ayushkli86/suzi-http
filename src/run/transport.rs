@@ -358,6 +358,7 @@ pub(super) fn run_live_resolved(
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
     captures: &mut BTreeMap<String, String>,
     known_values: &mut BTreeSet<String>,
+    sensitive_literals: &BTreeSet<String>,
     root: &Path,
     record: bool,
     confine_download: bool,
@@ -479,7 +480,10 @@ pub(super) fn run_live_resolved(
                 return Ok((result, None));
             }
             Err(TargetSendError::BlockedRedirect { status, origin }) => {
-                let origin = super::redirect::redact_known_case_insensitive(&origin, known_values);
+                let mut origin_values = known_values.clone();
+                origin_values.extend(sensitive_literals.iter().cloned());
+                let origin =
+                    super::redirect::redact_known_case_insensitive(&origin, &origin_values);
                 let message = blocked_redirect_message(&origin);
                 let mut result = base(resolved.url);
                 result.status = status;

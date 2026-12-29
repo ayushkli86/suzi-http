@@ -91,6 +91,7 @@ struct ExecutionContext<'a> {
 struct RequestState {
     captures: BTreeMap<String, String>,
     known_values: BTreeSet<String>,
+    sensitive_literals: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
     clients: BTreeMap<(u8, bool), HttpClient>,
@@ -101,6 +102,7 @@ impl RequestState {
         Self {
             captures: BTreeMap::new(),
             known_values,
+            sensitive_literals: BTreeSet::new(),
             token_cache: BTreeMap::new(),
             cookie_jar: Arc::new(crate::session::SessionCookieJar::new()),
             clients: BTreeMap::new(),
@@ -133,6 +135,7 @@ struct Handoff {
     captures: BTreeMap<String, String>,
     cookies: Vec<crate::session::ReceivedCookie>,
     known_values: BTreeSet<String>,
+    sensitive_literals: BTreeSet<String>,
 }
 
 /// Warnings for assertions with variables that will not replay like the live response. They are
@@ -434,18 +437,27 @@ fn execute_request(
                     cookie_jar: &state.cookie_jar,
                     is_cancelled: ctx.is_cancelled,
                 };
-                let (result, complete) = websocket::run_live(
-                    file,
-                    &request,
-                    resolved,
-                    &connect,
-                    &mut state.captures,
-                    &mut state.known_values,
-                )?;
+                let (result, complete) = {
+                    state
+                        .sensitive_literals
+                        .extend(resolved.sensitive_literals.iter().cloned());
+                    let (result, complete) = websocket::run_live(
+                        file,
+                        &request,
+                        resolved,
+                        &connect,
+                        &mut state.captures,
+                        &mut state.known_values,
+                    )?;
+                    (result, complete)
+                };
                 (result, (complete && ctx.record_fixtures).then(Vec::new))
             }
             Ok((mut resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
+                state
+                    .sensitive_literals
+                    .extend(resolved.sensitive_literals.iter().cloned());
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
                 // Transport-level credentials are sensitive even when the request template has
                 // no explicit secret: reqwest may attach a client identity.
@@ -494,6 +506,7 @@ fn execute_request(
                     &mut state.token_cache,
                     &mut state.captures,
                     &mut state.known_values,
+                    &state.sensitive_literals,
                     &options.root,
                     ctx.record_fixtures,
                     ctx.confine,
@@ -1058,6 +1071,7 @@ pub fn run_file_groups_with_cancel(
     let mut state = RequestState {
         captures,
         known_values,
+        sensitive_literals: BTreeSet::new(),
         token_cache,
         cookie_jar,
         clients,
@@ -1117,6 +1131,9 @@ pub fn run_file_groups_with_cancel(
                     state
                         .known_values
                         .extend(handoff.known_values.iter().cloned());
+                    state
+                        .sensitive_literals
+                        .extend(handoff.sensitive_literals.iter().cloned());
                 }
                 // An inherited value this request replaces but does not use may be out of date, and
                 // must not be handed on as its own if its capture fails.
@@ -1133,21 +1150,24 @@ pub fn run_file_groups_with_cancel(
                 captures.retain(|name, _| provides.contains(name));
                 let cookies = state.cookie_jar.take_received();
                 let known = std::mem::take(&mut state.known_values);
+                let sensitive_literals = std::mem::take(&mut state.sensitive_literals);
                 let _ = handoffs[index].set(Handoff {
                     captures,
                     cookies,
                     known_values: known.clone(),
+                    sensitive_literals: sensitive_literals.clone(),
                 });
                 // reqwest may still be finishing a timed-out request in the background, where a late
                 // Set-Cookie would land in the next request's jar, so only reuse after a response.
                 if result.response.is_some() {
                     *reuse = Some(state);
                 }
-                Ok((result, recording, known))
+                Ok((result, recording, known, sensitive_literals))
             },
         )?;
-        for (result, recording, known) in outcomes {
+        for (result, recording, known, sensitive_literals) in outcomes {
             state.known_values.extend(known);
+            state.sensitive_literals.extend(sensitive_literals);
             if let Some(recording) = recording {
                 recorded.push(results.len());
                 recordings.push(recording);
@@ -1199,9 +1219,11 @@ pub fn run_file_groups_with_cancel(
         explain_uncaptured(&mut results, &tasks);
     }
 
+    let mut error_redaction = state.known_values.clone();
+    error_redaction.extend(state.sensitive_literals.iter().cloned());
     for result in &mut results {
         if let Some(error) = &mut result.error {
-            *error = super::redirect::redact_known_case_insensitive(error, &state.known_values);
+            *error = super::redirect::redact_known_case_insensitive(error, &error_redaction);
         }
     }
 

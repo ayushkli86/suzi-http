@@ -24,6 +24,9 @@ pub(super) struct ResolvedRequest {
     pub(super) auth_values: Vec<String>,
     /// True when a secret, capture, or credential is sent in this request.
     pub(super) sensitive: bool,
+    /// Literal sensitive values for blocked-origin redaction, including values shorter than the
+    /// generic-secret minimum.
+    pub(super) sensitive_literals: BTreeSet<String>,
     /// The method a `GRPC` request calls; its `body` is the protobuf message.
     pub(super) grpc: Option<prost_reflect::MethodDescriptor>,
 }
@@ -265,6 +268,7 @@ fn resolve_message(
         Ok(url) => url,
         Err(err) => return Err((err, request.url_template.clone())),
     };
+    let mut sensitive_literals = BTreeSet::new();
     let mut headers = Vec::with_capacity(request.headers.len());
     for (name, value) in &request.headers {
         match vars.resolve_inner(value, known) {
@@ -293,7 +297,13 @@ fn resolve_message(
         Vec::new()
     };
     if mode == BodyMode::Live {
-        sensitive |= crate::redact::request_has_credentials(&url, &headers, None, known);
+        sensitive |= crate::redact::request_has_credentials(
+            &url,
+            &headers,
+            None,
+            known,
+            &mut sensitive_literals,
+        );
     }
 
     if let Some(path) = &request.directives.body_file {
@@ -310,7 +320,7 @@ fn resolve_message(
                 sensitive = true;
                 let bytes = read_confined_file(base_dir, path, "body file")
                     .map_err(|err| (err, url.clone()))?;
-                crate::redact::register_file_body_bytes(&bytes, known);
+                crate::redact::register_file_body_bytes(&bytes, known, &mut sensitive_literals);
                 body = Some(bytes);
             }
             BodyMode::DryRun => {
@@ -327,6 +337,7 @@ fn resolve_message(
             dry_body,
             auth_values,
             sensitive,
+            sensitive_literals,
             grpc: None,
         });
     }
@@ -342,8 +353,13 @@ fn resolve_message(
                     sensitive |= value_sensitive;
                     if mode == BodyMode::Live {
                         let field = format!("{name}={resolved}");
-                        sensitive |=
-                            crate::redact::request_has_credentials("", &[], Some(&field), known);
+                        sensitive |= crate::redact::request_has_credentials(
+                            "",
+                            &[],
+                            Some(&field),
+                            known,
+                            &mut sensitive_literals,
+                        );
                     }
                     parts.push(ResolvedFormPart::Field {
                         name: name.clone(),
@@ -359,7 +375,11 @@ fn resolve_message(
                         BodyMode::Live => {
                             let bytes = read_confined_file(base_dir, path, "form file")
                                 .map_err(|err| (err, url.clone()))?;
-                            crate::redact::register_file_body_bytes(&bytes, known);
+                            crate::redact::register_file_body_bytes(
+                                &bytes,
+                                known,
+                                &mut sensitive_literals,
+                            );
                             let size = bytes.len() as u64;
                             (Some(bytes), size)
                         }
@@ -416,6 +436,7 @@ fn resolve_message(
             dry_body,
             auth_values,
             sensitive,
+            sensitive_literals,
             grpc: None,
         });
     }
@@ -483,7 +504,13 @@ fn resolve_message(
     if mode == BodyMode::Live
         && let Some(body) = text_body.as_deref()
     {
-        sensitive |= crate::redact::request_has_credentials("", &[], Some(body), known);
+        sensitive |= crate::redact::request_has_credentials(
+            "",
+            &[],
+            Some(body),
+            known,
+            &mut sensitive_literals,
+        );
     }
 
     // A fixture has the response as JSON, so a replay needs no `.proto` file.
@@ -515,6 +542,7 @@ fn resolve_message(
         dry_body,
         auth_values,
         sensitive,
+        sensitive_literals,
         grpc,
     })
 }
@@ -620,6 +648,8 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": nullSecret91\n",
             "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npassword = \"MixedCaseFormSecret91\"\n",
             "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npassword= \"MixedCaseFormSecret91\"\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n{\"pass\\u0077ord\":\"LiteralEscKeySecret91\",}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"pass\\u0077ord\": \"LiteralEscKeySecret91\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",

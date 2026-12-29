@@ -17152,6 +17152,104 @@ fn null_prefixed_body_value_blocks_cross_origin_redirect() {
 }
 
 #[test]
+fn escaped_sensitive_keys_block_cross_origin_redirect() {
+    let dir = TestDir::new("escaped-key-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    for (name, body) in [
+        (
+            "trailing-comma",
+            "{\"pass\\u0077ord\":\"LiteralEscKeySecret91\",}",
+        ),
+        (
+            "prefixed",
+            "prefix {\"pass\\u0077ord\": \"LiteralEscKeySecret91\"}",
+        ),
+    ] {
+        let file = format!("{name}.http");
+        dir.write(
+            &file,
+            &format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\n{body}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi(dir.path(), &["run", &file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{name}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{name}: {error}");
+        assert!(
+            error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+            "{name}: {error}"
+        );
+    }
+    assert_eq!(source.request_count(), 2);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn short_literal_credentials_are_redacted_in_blocked_redirect_origins() {
+    let cases = [
+        (
+            "header.http",
+            "GET {base}/redirect-external-short/302\nX-Api-Key: AbC\n",
+        ),
+        (
+            "body.http",
+            "POST {base}/redirect-external-short/302\nContent-Type: application/json\n\n{\"password\":\"AbC\"}\n",
+        ),
+        (
+            "query.http",
+            "GET {base}/redirect-external-short/302?token=AbC\n",
+        ),
+    ];
+    for (file, source) in cases {
+        let dir = TestDir::new("short-literal-redirect-redaction");
+        let server = TestServer::start();
+        let base = server.base();
+        dir.write(file, &source.replace("{base}", &base));
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{file}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{file}: {error}");
+        assert!(
+            error.contains("http://***.attacker.invalid:9999"),
+            "{file}: {error}"
+        );
+        assert!(
+            !error.contains("http://abc.attacker.invalid"),
+            "{file}: {error}"
+        );
+        assert!(
+            !stdout(&out).contains("abc.attacker.invalid"),
+            "{file}: {}",
+            stdout(&out)
+        );
+        assert!(
+            !stderr(&out).contains("abc.attacker.invalid"),
+            "{file}: {}",
+            stderr(&out)
+        );
+        assert_eq!(server.request_count(), 1, "{file}");
+    }
+}
+
+#[test]
 fn invalid_or_duplicate_redirect_directives_exit_2_before_http() {
     let dir = TestDir::new("redirects-invalid");
     let server = TestServer::start();
