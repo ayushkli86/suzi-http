@@ -41,7 +41,7 @@ fn origin_label(url: &Url) -> String {
 
 pub(super) fn blocked_redirect_message(origin: &str) -> String {
     format!(
-        "blocked redirect to `{origin}` because this request contains a secret or captured value; remove sensitive values before redirecting, or send the request directly to the trusted origin"
+        "blocked redirect to `{origin}` because this request carries sensitive values or transport credentials (such as session cookies or a client certificate identity); review the request's secrets, captures, session, and client-certificate settings, or send it directly to the trusted origin"
     )
 }
 
@@ -63,6 +63,14 @@ mod tests {
         ] {
             assert!(!same_origin(&base, &Url::parse(other).unwrap()), "{other}");
         }
+    }
+
+    #[test]
+    fn blocked_redirect_message_explains_transport_credentials() {
+        let message = blocked_redirect_message("https://attacker.example:9443");
+        assert!(message.contains("sensitive values or transport credentials"));
+        assert!(message.contains("session cookies"));
+        assert!(message.contains("client certificate identity"));
     }
 
     #[test]

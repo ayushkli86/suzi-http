@@ -15298,7 +15298,10 @@ fn sensitive_redirects_block_cross_origin_for_all_redirect_statuses_and_payload_
             .unwrap_or_else(|| panic!("{result}"));
         assert!(error.contains("blocked redirect"), "{error}");
         assert!(error.contains("attacker.invalid:9999"), "{error}");
-        assert!(error.contains("secret or captured value"), "{error}");
+        assert!(
+            error.contains("sensitive values or transport credentials"),
+            "{error}"
+        );
         assert!(!error.contains("redirect-query-secret-71"), "{error}");
     }
     assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
