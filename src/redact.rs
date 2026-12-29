@@ -1354,6 +1354,71 @@ pub fn collect_request_credentials(
     }
 }
 
+/// True when the resolved request materials contain a recognizable credential, including literal
+/// headers, URL parameters, and sensitive body keys, so redirects cannot leak them.
+pub fn request_has_credentials(
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> bool {
+    let mut found = BTreeSet::new();
+    collect_request_credentials(url, headers, body, &mut found);
+    if !found.is_empty() {
+        return true;
+    }
+    if headers
+        .iter()
+        .any(|(name, _)| crate::import::is_sensitive_key(name))
+        || url_has_sensitive_parts(url)
+    {
+        return true;
+    }
+    body.is_some_and(text_has_credential_shape)
+}
+
+fn url_has_sensitive_parts(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return true;
+    }
+    parsed
+        .query_pairs()
+        .any(|(name, _)| crate::import::is_sensitive_key(name.as_ref()))
+}
+
+fn text_has_credential_shape(text: &str) -> bool {
+    if let Ok(value) = serde_json::from_str::<Value>(text)
+        && json_has_sensitive_value(&value)
+    {
+        return true;
+    }
+    SENSITIVE_FORM_PAIR
+        .captures_iter(text)
+        .any(|captures| !captures[1].is_empty())
+}
+
+fn json_has_sensitive_value(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, nested)| {
+            (is_sensitive_key(key) && value_is_present(nested)) || json_has_sensitive_value(nested)
+        }),
+        Value::Array(items) => items.iter().any(json_has_sensitive_value),
+        _ => false,
+    }
+}
+
+fn value_is_present(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
 /// Add a cookie value together with its unquoted and percent-decoded forms.
 pub fn insert_cookie_value(value: &str, known: &mut BTreeSet<String>) {
     let value = value.trim();

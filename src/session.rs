@@ -540,6 +540,22 @@ impl SessionCookieJar {
             .map(|store| store.iter_unexpired().cloned().collect())
             .unwrap_or_default()
     }
+
+    /// True when the jar holds any unexpired cookie, without cloning its values.
+    pub fn has_cookies(&self) -> bool {
+        self.store
+            .read()
+            .map(|store| store.iter_unexpired().next().is_some())
+            .unwrap_or(false)
+    }
+
+    /// True when at least one unexpired cookie would be sent to `url`.
+    pub fn has_cookies_for(&self, url: &url::Url) -> bool {
+        self.store
+            .read()
+            .map(|store| store.get_request_values(url).next().is_some())
+            .unwrap_or(false)
+    }
 }
 
 fn record_set_cookie_value(raw: &str, seen: &Mutex<BTreeSet<String>>) {

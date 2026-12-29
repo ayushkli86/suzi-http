@@ -292,6 +292,9 @@ fn resolve_message(
     } else {
         Vec::new()
     };
+    if mode == BodyMode::Live && !sensitive {
+        sensitive = crate::redact::request_has_credentials(&url, &headers, None);
+    }
 
     if let Some(path) = &request.directives.body_file {
         if !has_header(&headers, "content-type") {
@@ -336,6 +339,10 @@ fn resolve_message(
                         .resolve_inner(value, known)
                         .map_err(|err| (err, url.clone()))?;
                     sensitive |= value_sensitive;
+                    if mode == BodyMode::Live && !sensitive {
+                        sensitive = crate::import::is_sensitive_key(name)
+                            || crate::redact::request_has_credentials("", &[], Some(&resolved));
+                    }
                     parts.push(ResolvedFormPart::Field {
                         name: name.clone(),
                         value: resolved,
@@ -470,6 +477,13 @@ fn resolve_message(
         }
     }
 
+    if mode == BodyMode::Live
+        && !sensitive
+        && let Some(body) = text_body.as_deref()
+    {
+        sensitive = crate::redact::request_has_credentials("", &[], Some(body));
+    }
+
     // A fixture has the response as JSON, so a replay needs no `.proto` file.
     let mut grpc = None;
     let mut message = None;
@@ -559,5 +573,32 @@ mod sensitivity_tests {
             &captures,
             &store
         ));
+    }
+
+    #[test]
+    fn literal_and_plain_variable_credentials_are_sensitive() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        for source in [
+            "GET https://example.test/?token=literal-query-secret\n",
+            "GET https://example.test/?token=abc\n",
+            "GET https://example.test/\nX-Api-Key: literal-header-secret\n",
+            "GET https://example.test/\nX-Api-Key: abc\n",
+            "GET https://example.test/\nAuthorization: Bearer literal-token\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
+            "@token = plain-file-variable\nGET https://example.test/?token={{token}}\n",
+            "@api_key = plain-file-variable\nGET https://example.test/\nX-Api-Key: {{api_key}}\n",
+        ] {
+            assert!(resolve(source, &captures, &store), "{source}");
+        }
+        for source in [
+            "GET https://example.test/plain?page=2\n",
+            "GET https://example.test/\nX-Trace: ordinary-value\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"name\":\"ordinary value\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nordinary text\n",
+        ] {
+            assert!(!resolve(source, &captures, &store), "{source}");
+        }
     }
 }

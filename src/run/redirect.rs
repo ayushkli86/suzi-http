@@ -1,5 +1,6 @@
 //! Redirect policy helpers for requests that carry credentials or captured values.
 
+use crate::session::SessionCookieJar;
 use reqwest::blocking::Response;
 use url::{Host, Url};
 
@@ -7,22 +8,48 @@ pub(super) fn same_origin(left: &Url, right: &Url) -> bool {
     left.origin() == right.origin()
 }
 
-/// Return a safe origin label for a cross-origin redirect response. Never include its path,
-/// query, fragment, or userinfo: any of those may contain credentials.
-pub(super) fn blocked_redirect_origin(response: &Response) -> Option<String> {
-    if !response.status().is_redirection() {
-        return None;
-    }
+fn followed_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn redirect_target(response: &Response) -> Option<Url> {
     let location = response
         .headers()
         .get(reqwest::header::LOCATION)?
         .to_str()
         .ok()?;
-    let target = response.url().join(location).ok()?;
+    response.url().join(location).ok()
+}
+
+/// Return a safe origin label for a cross-origin redirect response. Never include its path,
+/// query, fragment, or userinfo: any of those may contain credentials.
+pub(super) fn blocked_redirect_origin(response: &Response) -> Option<String> {
+    if !followed_redirect_status(response.status().as_u16()) {
+        return None;
+    }
+    let target = redirect_target(response)?;
     if same_origin(response.url(), &target) {
         return None;
     }
     Some(origin_label(&target))
+}
+
+/// True when a stored cookie would be attached to the request or its redirect target.
+pub(super) fn redirect_carries_cookies(
+    cookie_jar: &SessionCookieJar,
+    previous: &Url,
+    next: &Url,
+) -> bool {
+    cookie_jar.has_cookies_for(previous) || cookie_jar.has_cookies_for(next)
+}
+
+/// True when a response redirect would carry a stored or freshly set cookie.
+pub(super) fn response_redirect_carries_cookies(
+    cookie_jar: &SessionCookieJar,
+    response: &Response,
+) -> bool {
+    redirect_target(response)
+        .is_some_and(|next| redirect_carries_cookies(cookie_jar, response.url(), &next))
 }
 
 fn origin_label(url: &Url) -> String {
@@ -71,6 +98,16 @@ mod tests {
         assert!(message.contains("sensitive values or transport credentials"));
         assert!(message.contains("session cookies"));
         assert!(message.contains("client certificate identity"));
+    }
+
+    #[test]
+    fn only_followed_redirect_statuses_are_blocked() {
+        for status in [301, 302, 303, 307, 308] {
+            assert!(followed_redirect_status(status), "{status}");
+        }
+        for status in [300, 304, 305, 306] {
+            assert!(!followed_redirect_status(status), "{status}");
+        }
     }
 
     #[test]

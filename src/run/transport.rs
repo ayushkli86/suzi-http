@@ -15,7 +15,9 @@ use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
 use super::grpc::Channel;
 use super::oauth::{CachedOAuthToken, OAuthSession, refresh_cached_oauth_token};
-use super::redirect::{blocked_redirect_message, blocked_redirect_origin};
+use super::redirect::{
+    blocked_redirect_message, blocked_redirect_origin, response_redirect_carries_cookies,
+};
 use super::results::{
     DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, RequestTiming, ResponseResult,
     RunFailure, StreamResult, StreamSink,
@@ -77,6 +79,10 @@ fn read_capped_body(
 pub(super) enum TargetSendError {
     Build(String),
     Final {
+        status: Option<u16>,
+        message: String,
+    },
+    BlockedRedirect {
         status: Option<u16>,
         message: String,
     },
@@ -177,11 +183,11 @@ fn send_target_request(
         let received = Instant::now();
         let phases = timing.insert(client.timing(started, received, &response));
         let status = response.status().as_u16();
-        if (resolved.sensitive || !cookie_jar.snapshot().is_empty())
-            && redirects_enabled
+        if redirects_enabled
             && let Some(origin) = blocked_redirect_origin(&response)
+            && (resolved.sensitive || response_redirect_carries_cookies(cookie_jar, &response))
         {
-            return Err(TargetSendError::Final {
+            return Err(TargetSendError::BlockedRedirect {
                 status: Some(status),
                 message: blocked_redirect_message(&origin),
             });
@@ -346,7 +352,7 @@ pub(super) fn run_live_resolved(
     request: &Request,
     mut resolved: ResolvedRequest,
     client: &HttpClient,
-    oauth_client: &reqwest::blocking::Client,
+    oauth_client: Option<&reqwest::blocking::Client>,
     oauth: Option<OAuthSession>,
     cookie_jar: &crate::session::SessionCookieJar,
     token_cache: &mut BTreeMap<String, CachedOAuthToken>,
@@ -463,7 +469,10 @@ pub(super) fn run_live_resolved(
                 elapsed = Duration::ZERO;
                 continue;
             }
-            Err(TargetSendError::Final { status, message }) => {
+            Err(
+                TargetSendError::Final { status, message }
+                | TargetSendError::BlockedRedirect { status, message },
+            ) => {
                 let mut result = base(resolved.url);
                 result.status = status;
                 result.duration_ms = elapsed.as_millis() as u64;
@@ -480,6 +489,7 @@ pub(super) fn run_live_resolved(
         if response.status == unauthorized
             && !retried_after_401
             && let Some(session) = oauth.as_ref()
+            && let Some(oauth_client) = oauth_client
         {
             let can_refresh = token_cache
                 .get(&session.cache_key)

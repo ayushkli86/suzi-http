@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::discovery::normalize_display_path;
 use super::options::RunOptions;
-use super::redirect::same_origin;
+use super::redirect::{redirect_carries_cookies, same_origin};
 use super::results::RunFailure;
 use super::timing::HttpClient;
 
@@ -189,15 +189,11 @@ pub(super) fn build_client(
         let limited = reqwest::redirect::Policy::limited(redirect_limit as usize);
         let cookie_jar = Arc::clone(cookie_jar);
         reqwest::redirect::Policy::custom(move |attempt| {
-            // Reqwest stores Set-Cookie headers before invoking the redirect policy. Inspect the
-            // live jar here as well as the request's precomputed sensitivity: a first response
-            // can create a cookie that would otherwise be sent to a cross-origin redirect.
-            let has_cookies = !cookie_jar.snapshot().is_empty();
-            if (sensitive || has_cookies)
-                && attempt
-                    .previous()
-                    .last()
-                    .is_some_and(|previous| !same_origin(previous, attempt.url()))
+            // Reqwest stores Set-Cookie headers before invoking the redirect policy. Check only
+            // cookies that match the immediate request or redirect target, not the whole jar.
+            if let Some(previous) = attempt.previous().last()
+                && !same_origin(previous, attempt.url())
+                && (sensitive || redirect_carries_cookies(&cookie_jar, previous, attempt.url()))
             {
                 attempt.stop()
             } else {

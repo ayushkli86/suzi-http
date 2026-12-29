@@ -158,6 +158,14 @@ fn json_response(status: u16, body: impl Into<String>) -> Response {
     }
 }
 
+fn target_port(req: &Recorded) -> u16 {
+    req.target
+        .split("port=")
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or_default()
+}
+
 fn route(req: &Recorded) -> Response {
     let path = req.target.split('?').next().unwrap_or("/");
     match path {
@@ -204,11 +212,7 @@ fn route(req: &Recorded) -> Response {
             }
         }
         "/redirect-set-cookie" => {
-            let port = req.target
-                .split("port=")
-                .nth(1)
-                .and_then(|value| value.parse::<u16>().ok())
-                .unwrap_or_default();
+            let port = target_port(req);
             Response {
                 status: 302,
                 headers: vec![
@@ -218,6 +222,33 @@ fn route(req: &Recorded) -> Response {
                 body: Vec::new(),
             }
         }
+        "/redirect-set-unrelated-cookie" => Response {
+            status: 302,
+            headers: vec![
+                (
+                    "Location".into(),
+                    format!("http://127.0.0.1:{}/collect", target_port(req)),
+                ),
+                (
+                    "Set-Cookie".into(),
+                    "theme=cookie-path-secret-83; Path=/only; HttpOnly".into(),
+                ),
+            ],
+            body: Vec::new(),
+        },
+        "/redirect-to-port" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                format!("http://127.0.0.1:{}/collect", target_port(req)),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-via-same-origin" => Response {
+            status: 302,
+            headers: vec![("Location".into(), "/redirect-external/302".into())],
+            body: Vec::new(),
+        },
         "/collect" => json_response(200, "redirect reached"),
         "/oauth/token/denied" => json_response(
             400,
@@ -15611,6 +15642,265 @@ fn oauth_redirect_cookie_values_are_redacted_from_blocked_origin() {
         server.request_count(),
         1,
         "the protected target request must not be sent"
+    );
+}
+
+#[test]
+fn literal_credentials_block_cross_origin_redirects() {
+    let dir = TestDir::new("literal-credential-redirect");
+    let server = TestServer::start();
+    let base = server.base();
+    let query_value = "literal-query-secret-71";
+    let header_value = "literal-header-secret-72";
+    let body_value = "literal-body-secret-73";
+    let file_var_value = "plain-file-var-secret-74";
+    dir.write(
+        "literal.http",
+        &format!(
+            "\
+@token = {file_var_value}
+# @name query
+GET {base}/redirect-external/302?token={query_value}
+
+###
+# @name header
+GET {base}/redirect-external/302
+X-Api-Key: {header_value}
+
+###
+# @name body
+POST {base}/redirect-external/302
+Content-Type: application/json
+
+{{\"password\":\"{body_value}\"}}
+
+###
+# @name plain-var
+GET {base}/redirect-external/302?token={{{{token}}}}
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "literal.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4, "{doc}");
+    for result in results {
+        assert_eq!(result["status"], 302, "{result}");
+        let error = result["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(error.contains("attacker.invalid:9999"), "{error}");
+        assert!(!error.contains("redirect-query-secret-71"), "{error}");
+    }
+    assert_eq!(server.request_count(), 4);
+}
+
+#[test]
+fn sensitive_redirects_follow_same_origin_before_blocking_cross_origin() {
+    let dir = TestDir::new("redirect-chain-cross-origin");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "chain.http",
+        &format!("GET {base}/redirect-via-same-origin\nX-Api-Key: same-origin-chain-secret-75\n"),
+    );
+    let out = suzi(dir.path(), &["run", "chain.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 302, "{doc}");
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(error.contains("attacker.invalid:9999"), "{error}");
+    let targets: Vec<String> = server
+        .requests()
+        .into_iter()
+        .map(|request| request.target)
+        .collect();
+    assert_eq!(
+        targets,
+        vec!["/redirect-via-same-origin", "/redirect-external/302"]
+    );
+}
+
+#[test]
+fn ordinary_cross_origin_redirects_still_work() {
+    let dir = TestDir::new("ordinary-cross-origin-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write(
+        "ordinary.http",
+        &format!(
+            "# @assert status == 200\nGET {}/redirect-to-port?port={}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "ordinary.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    assert_eq!(source.request_count(), 1);
+    assert_eq!(target.request_count(), 1);
+    assert_eq!(
+        target.requests()[0]
+            .headers
+            .get("cookie")
+            .map(String::as_str),
+        None
+    );
+}
+
+#[test]
+fn unrelated_path_cookies_do_not_block_cross_origin_redirects() {
+    let dir = TestDir::new("unrelated-cookie-path-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let cookie_secret = "cookie-path-secret-83";
+    dir.write(
+        "cookie.http",
+        &format!(
+            "# @assert status == 200\nGET {}/redirect-set-unrelated-cookie?port={}\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "cookie.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    assert_eq!(source.request_count(), 1);
+    assert_eq!(target.request_count(), 1);
+    assert_eq!(
+        target.requests()[0]
+            .headers
+            .get("cookie")
+            .map(String::as_str),
+        None
+    );
+    assert!(!stdout(&out).contains(cookie_secret), "{}", stdout(&out));
+}
+
+#[test]
+fn non_followed_redirect_statuses_are_not_blocked() {
+    let dir = TestDir::new("non-followed-redirect-statuses");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "statuses.http",
+        &format!(
+            "\
+# @assert status == 300
+GET {base}/redirect-external/300
+X-Api-Key: non-followed-secret-76
+
+###
+# @assert status == 304
+GET {base}/redirect-external/304
+X-Api-Key: non-followed-secret-76
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "statuses.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 300, "{doc}");
+    assert!(doc["results"][0]["error"].is_null(), "{doc}");
+    assert_eq!(doc["results"][1]["status"], 304, "{doc}");
+    assert!(doc["results"][1]["error"].is_null(), "{doc}");
+    assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn poll_does_not_retry_blocked_redirects() {
+    let dir = TestDir::new("poll-blocked-redirect");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "poll.http",
+        &format!(
+            "\
+# @poll 3 interval=50ms
+# @assert status == 200
+GET {base}/redirect-external/302
+X-Api-Key: poll-blocked-secret-77
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "poll.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 302, "{doc}");
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert_eq!(
+        server.request_count(),
+        1,
+        "@poll must not retry a deterministic blocked redirect"
+    );
+}
+
+#[test]
+fn many_redirect_limits_work_with_bounded_client_cache() {
+    let dir = TestDir::new("many-redirect-limits");
+    let server = TestServer::start();
+    let base = server.base();
+    let mut source = String::new();
+    for limit in 0..=5 {
+        source.push_str(&format!(
+            "# @redirects {limit}\n# @assert status == 200\nGET {base}/redirect/0\n\n###\n"
+        ));
+    }
+    dir.write("limits.http", &source);
+    let out = suzi(dir.path(), &["run", "limits.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 6, "{doc}");
+    assert!(
+        results.iter().all(|result| result["status"] == 200),
+        "{doc}"
     );
 }
 

@@ -39,7 +39,9 @@
 - `# @timeout <secs>`: positive integer. Overrides `--timeout`/config for this request and its `@oauth` call.
 - `# @redirects <N>`: `0` to `100`, default `10`.
   - `0` returns the redirect response itself without classifying or following its `Location`.
-  - For `N > 0`, requests carrying resolved secrets/captures, stored cookies, or a configured client certificate identity may follow same-origin redirects but stop before a cross-origin request. A cookie newly set by a response is checked before its redirect is followed. Ordinary requests without transport credentials follow up to `N` redirects.
+  - For `N > 0`, requests carrying resolved secrets/captures, recognizable literal credentials, stored cookies matching the request or redirect target, or a configured client certificate identity may follow same-origin redirects but stop before a cross-origin request.
+  - A cookie newly set by a response is checked before its redirect is followed. Ordinary requests without transport credentials follow up to `N` redirects.
+  - Blocked redirects are final failures, not retried by `@retry` or `@poll`.
   - `@oauth` token calls always use `10` and apply the same credential protection.
 - `# @retry <attempts> [delay=<duration>] [backoff=<factor>]`: retries transient failures.
   - `<attempts>` is the total, `2` to `10`. `<duration>` is like `250ms` or `2s` (default `250ms`). `<factor>` is `1` to `10` (default `1`).
