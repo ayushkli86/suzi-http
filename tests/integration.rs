@@ -295,6 +295,54 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerednested/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalnestedsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowersecondsecret/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://secondsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowernumeric/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://987654321.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerusername/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://secret931.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowersemicolon/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalsemibodysecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowersemiquery/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalsemissecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-external-lowerform/302" => Response {
             status: 302,
             headers: vec![(
@@ -16334,6 +16382,68 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
             assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
         }
         assert_eq!(server.request_count(), 1);
+    }
+}
+
+#[test]
+fn nested_and_delimited_credentials_are_blocked_and_redacted() {
+    let cases: [(&str, &str, &[&str]); 6] = [
+        (
+            "wrapped-json.http",
+            "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
+            &["LiteralNestedSecret91", "literalnestedsecret91"],
+        ),
+        (
+            "array-json.http",
+            "POST {base}/redirect-external-lowersecondsecret/302\nContent-Type: application/json\n\n[{\"password\":{\"value\":\"FirstSecret91\"}},{\"password\":{\"value\":\"SecondSecret91\"}}]\n",
+            &["SecondSecret91", "secondsecret91"],
+        ),
+        (
+            "numeric-json.http",
+            "POST {base}/redirect-external-lowernumeric/302\nContent-Type: application/json\n\n{\"oauth2_token\":987654321}\n",
+            &["987654321"],
+        ),
+        (
+            "encoded-username.http",
+            "GET http://Secret%3931@{host}/redirect-external-lowerusername/302\n",
+            &["Secret%3931", "Secret931", "secret931"],
+        ),
+        (
+            "semicolon-body.http",
+            "POST {base}/redirect-external-lowersemicolon/302\nContent-Type: application/x-www-form-urlencoded\n\npage=1;session_id=LiteralSemiBodySecret91\n",
+            &["LiteralSemiBodySecret91", "literalsemibodysecret91"],
+        ),
+        (
+            "semicolon-query.http",
+            "GET {base}/redirect-external-lowersemiquery/302?a=1;session_id=LiteralSemisSecret91\n",
+            &["LiteralSemisSecret91", "literalsemissecret91"],
+        ),
+    ];
+    for (file, source, needles) in cases {
+        let dir = TestDir::new("nested-delimited-redirect-redaction");
+        let server = TestServer::start();
+        let base = server.base();
+        let host = base.strip_prefix("http://").unwrap_or(&base);
+        let source = source.replace("{base}", &base).replace("{host}", host);
+        dir.write(file, &source);
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{file}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{file}: {doc}");
+        assert!(error.contains("attacker.invalid:9999"), "{file}: {doc}");
+        for needle in needles {
+            assert!(!error.contains(needle), "{file}: {error}");
+            assert!(!stdout(&out).contains(needle), "{file}: {}", stdout(&out));
+            assert!(!stderr(&out).contains(needle), "{file}: {}", stderr(&out));
+        }
+        assert_eq!(server.request_count(), 1, "{file}");
     }
 }
 
