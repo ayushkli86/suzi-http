@@ -185,21 +185,25 @@ pub(super) fn build_client(
 ) -> Result<HttpClient, RunFailure> {
     let policy = if redirect_limit == 0 {
         reqwest::redirect::Policy::none()
-    } else if sensitive {
+    } else {
         let limited = reqwest::redirect::Policy::limited(redirect_limit as usize);
+        let cookie_jar = Arc::clone(cookie_jar);
         reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt
-                .previous()
-                .last()
-                .is_some_and(|previous| !same_origin(previous, attempt.url()))
+            // Reqwest stores Set-Cookie headers before invoking the redirect policy. Inspect the
+            // live jar here as well as the request's precomputed sensitivity: a first response
+            // can create a cookie that would otherwise be sent to a cross-origin redirect.
+            let has_cookies = !cookie_jar.snapshot().is_empty();
+            if (sensitive || has_cookies)
+                && attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| !same_origin(previous, attempt.url()))
             {
                 attempt.stop()
             } else {
                 limited.redirect(attempt)
             }
         })
-    } else {
-        reqwest::redirect::Policy::limited(redirect_limit as usize)
     };
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))

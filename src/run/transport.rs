@@ -123,6 +123,7 @@ fn send_target_request(
     record: bool,
     skip_unauthorized_body: bool,
     redirects_enabled: bool,
+    cookie_jar: &crate::session::SessionCookieJar,
     mut stream: Option<&mut StreamRead<'_>>,
     timing: &mut Option<RequestTiming>,
 ) -> Result<TargetResponse, TargetSendError> {
@@ -176,7 +177,7 @@ fn send_target_request(
         let received = Instant::now();
         let phases = timing.insert(client.timing(started, received, &response));
         let status = response.status().as_u16();
-        if resolved.sensitive
+        if (resolved.sensitive || !cookie_jar.snapshot().is_empty())
             && redirects_enabled
             && let Some(origin) = blocked_redirect_origin(&response)
         {
@@ -443,6 +444,7 @@ pub(super) fn run_live_resolved(
                     .redirects
                     .unwrap_or(super::client::DEFAULT_REDIRECTS)
                     > 0,
+                cookie_jar,
                 stream_ctx.as_mut(),
                 &mut timing,
             )

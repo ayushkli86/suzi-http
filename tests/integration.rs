@@ -189,6 +189,22 @@ fn route(req: &Recorded) -> Response {
                 body: Vec::new(),
             }
         }
+        "/redirect-set-cookie" => {
+            let port = req.target
+                .split("port=")
+                .nth(1)
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or_default();
+            Response {
+                status: 302,
+                headers: vec![
+                    ("Location".into(), format!("http://127.0.0.1:{port}/collect")),
+                    ("Set-Cookie".into(), "sid=fresh-cookie-secret-91bd; Path=/; HttpOnly".into()),
+                ],
+                body: Vec::new(),
+            }
+        }
+        "/collect" => json_response(200, "redirect reached"),
         "/oauth/token/denied" => json_response(
             400,
             serde_json::json!({
@@ -15384,6 +15400,49 @@ fn configured_client_identity_protects_cross_origin_redirects() {
         server.request_count(),
         1,
         "the protected request should reach the mTLS server once"
+    );
+}
+
+#[test]
+fn newly_set_cookies_protect_cross_origin_redirects() {
+    let dir = TestDir::new("fresh-cookie-redirect");
+    let source = TestServer::start();
+    let attacker = TestServer::start();
+    dir.write(
+        "fresh-cookie-redirect.http",
+        &format!(
+            "GET {}/redirect-set-cookie?port={}\n",
+            source.base(),
+            attacker.addr.port()
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "fresh-cookie-redirect.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 302, "{doc}");
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(
+        error.contains(&format!("127.0.0.1:{}", attacker.addr.port())),
+        "{doc}"
+    );
+    assert!(
+        !stdout(&out).contains("fresh-cookie-secret-91bd"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(source.request_count(), 1);
+    assert_eq!(
+        attacker.request_count(),
+        0,
+        "the fresh cookie must not be sent cross-origin"
     );
 }
 
