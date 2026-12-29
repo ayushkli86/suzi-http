@@ -255,6 +255,46 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerquery/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://lowercase-query-secret-91af.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerheader2/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://secondheadersecret-91af.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerndjson2/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://lowercasendjsonsecondsecret.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowertwotext/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://secondtextsecret.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerunquoted/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literal-secret-91af.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-external-lowerform/302" => Response {
             status: 302,
             headers: vec![(
@@ -16235,6 +16275,66 @@ Content-Type: application/json
         assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
     }
     assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors() {
+    let cases = [
+        (
+            "query-header.http",
+            "GET {base}/redirect-external-lowerquery/302?session_id=LowerCase-Query-Secret-91aF\nX-Trace: Bearer raw-header-secret-91\n",
+            "LowerCase-Query-Secret-91aF",
+            "lowercase-query-secret-91af",
+        ),
+        (
+            "two-headers.http",
+            "GET {base}/redirect-external-lowerheader2/302\nX-Password: FirstHeaderSecret-91\nX-Secret: SecondHeaderSecret-91aF\n",
+            "SecondHeaderSecret-91aF",
+            "secondheadersecret-91af",
+        ),
+        (
+            "two-ndjson.http",
+            "POST {base}/redirect-external-lowerndjson2/302\nContent-Type: application/x-ndjson\n\n{\"oauth2_token\":\"LiteralFirstNdjsonSecret\"}\n{\"very_long_client_password\":\"LowerCaseNdjsonSecondSecret\"}\n",
+            "LowerCaseNdjsonSecondSecret",
+            "lowercasendjsonsecondsecret",
+        ),
+        (
+            "two-text.http",
+            "POST {base}/redirect-external-lowertwotext/302\nContent-Type: text/plain\n\n\"oauth2_token\":\"FirstTextSecret\" \"very_long_client_password\":\"SecondTextSecret\"\n",
+            "SecondTextSecret",
+            "secondtextsecret",
+        ),
+        (
+            "unquoted.http",
+            "POST {base}/redirect-external-lowerunquoted/302\nContent-Type: text/plain\n\n{\"password\": literal-secret-91aF}\n",
+            "literal-secret-91aF",
+            "literal-secret-91af",
+        ),
+    ];
+    for (file, source, secret, lower) in cases {
+        let dir = TestDir::new("multi-credential-redirect-redaction");
+        let server = TestServer::start();
+        let base = server.base();
+        dir.write(file, &source.replace("{base}", &base));
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{doc}");
+        assert!(error.contains("attacker.invalid:9999"), "{doc}");
+        for needle in [secret, lower] {
+            assert!(!error.contains(needle), "{error}");
+            assert!(!stdout(&out).contains(needle), "{}", stdout(&out));
+            assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
+        }
+        assert_eq!(server.request_count(), 1);
+    }
 }
 
 #[test]
