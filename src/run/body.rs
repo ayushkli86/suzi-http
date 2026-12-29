@@ -585,6 +585,10 @@ mod sensitivity_tests {
             "GET https://example.test/\nX-Api-Key: literal-header-secret\n",
             "GET https://example.test/\nX-Api-Key: abc\n",
             "GET https://example.test/\nAuthorization: Bearer literal-token\n",
+            "GET https://example.test/\nX-Password: LowerCase-Header-Secret-91aF\n",
+            "GET https://example.test/\nX-Trace: Bearer raw-header-secret-91\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"note\":\"Bearer raw-body-secret-91\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nIt's {\"password\":\"literal-secret-123\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",
@@ -595,6 +599,7 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: application/json\n\n{\"oauth2_token\":42}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"session_id\":\"literal-body-secret\",}\n",
             "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\naccessToken=literal-body-secret\n",
+            "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\nsession_id=LowerCase-Form-Secret-91aF\n",
             "@token = plain-file-variable\nGET https://example.test/?token={{token}}\n",
             "@api_key = plain-file-variable\nGET https://example.test/\nX-Api-Key: {{api_key}}\n",
         ] {

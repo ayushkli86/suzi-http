@@ -247,6 +247,22 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerheader/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://lowercase-header-secret-91af.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerform/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://lowercase-form-secret-91af.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         _ if path.starts_with("/redirect-external/") => {
             let status: u16 = path.trim_start_matches("/redirect-external/").parse().unwrap_or(302);
             Response {
@@ -15729,6 +15745,18 @@ Content-Type: application/x-ndjson
 
 {{\"oauth2_token\":\"literal-ndjson-secret-75\"}}
 {{\"x\":1}}
+
+###
+# @name bearer-body
+POST {base}/redirect-external/302
+Content-Type: application/json
+
+{{\"note\":\"Bearer raw-redirect-bearer-75\"}}
+
+###
+# @name bearer-header
+GET {base}/redirect-external/302
+X-Trace: Bearer raw-redirect-bearer-76
 "
         ),
     );
@@ -15742,7 +15770,7 @@ Content-Type: application/x-ndjson
     );
     let doc = json(&out);
     let results = doc["results"].as_array().unwrap();
-    assert_eq!(results.len(), 5, "{doc}");
+    assert_eq!(results.len(), 7, "{doc}");
     for result in results {
         assert_eq!(result["status"], 302, "{result}");
         let error = result["error"].as_str().unwrap_or("");
@@ -15750,7 +15778,7 @@ Content-Type: application/x-ndjson
         assert!(error.contains("attacker.invalid:9999"), "{error}");
         assert!(!error.contains("redirect-query-secret-71"), "{error}");
     }
-    assert_eq!(server.request_count(), 5);
+    assert_eq!(server.request_count(), 7);
 }
 
 #[test]
@@ -16033,6 +16061,47 @@ fn oauth_blocked_redirect_redacts_intermediate_hop_and_lowercased_cookies() {
             assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
         }
         assert_eq!(server.request_count(), hops);
+    }
+}
+
+#[test]
+fn literal_header_and_form_credentials_are_redacted_from_blocked_redirect_errors() {
+    for (file, source, secret, lower) in [
+        (
+            "header.http",
+            "GET {base}/redirect-external-lowerheader/302\nX-Password: LowerCase-Header-Secret-91aF\n",
+            "LowerCase-Header-Secret-91aF",
+            "lowercase-header-secret-91af",
+        ),
+        (
+            "form.http",
+            "POST {base}/redirect-external-lowerform/302\nContent-Type: application/x-www-form-urlencoded\n\nsession_id=LowerCase-Form-Secret-91aF\n",
+            "LowerCase-Form-Secret-91aF",
+            "lowercase-form-secret-91af",
+        ),
+    ] {
+        let dir = TestDir::new("literal-header-form-redirect-redaction");
+        let server = TestServer::start();
+        let base = server.base();
+        dir.write(file, &source.replace("{base}", &base));
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{doc}");
+        assert!(error.contains("attacker.invalid:9999"), "{doc}");
+        for needle in [secret, lower] {
+            assert!(!error.contains(needle), "{error}");
+            assert!(!stdout(&out).contains(needle), "{}", stdout(&out));
+            assert!(!stderr(&out).contains(needle), "{}", stderr(&out));
+        }
+        assert_eq!(server.request_count(), 1);
     }
 }
 
