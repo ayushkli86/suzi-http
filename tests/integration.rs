@@ -17102,6 +17102,24 @@ fn graphql_block_string_credentials_block_cross_origin_redirect() {
 }
 
 #[test]
+fn graphql_unicode_block_string_dry_run_does_not_panic() {
+    let dir = TestDir::new("graphql-unicode-block");
+    dir.write(
+        "unicode.http",
+        "# @graphql\nPOST https://x.example/\nContent-Type: application/json\n\nmutation { login(password: \"\"\"sécret\"\"\") { ok } }\n",
+    );
+    let out = suzi(dir.path(), &["run", "unicode.http", "--dry-run", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(!stdout(&out).contains("sécret"), "{}", stdout(&out));
+}
+
+#[test]
 fn null_prefixed_body_value_blocks_cross_origin_redirect() {
     let dir = TestDir::new("null-prefixed-redirect");
     let source = TestServer::start();

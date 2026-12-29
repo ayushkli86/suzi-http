@@ -615,6 +615,7 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"password\": [\"LiteralTruncatedArraySecret91\"\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix \"payload\": \"{\\\"password\\\":\\\"LiteralUnterminatedNestedSecret91\\\"\n",
             "# @graphql\nPOST https://example.test/\nContent-Type: application/json\n\nmutation { login(password: \"\"\"BlockSecret91\"\"\") { ok } }\n",
+            "# @graphql\nPOST https://example.test/\nContent-Type: application/json\n\nmutation { login(password: \"\"\"sécret\"\"\") { ok } }\n",
             "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": nullSecret91}\n",
             "POST https://example.test/\nContent-Type: text/plain\n\n{\"password\": nullSecret91\n",
             "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\npassword = \"MixedCaseFormSecret91\"\n",

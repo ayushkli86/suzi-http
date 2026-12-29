@@ -1640,11 +1640,11 @@ fn collect_quoted_value(
         let mut end = index + 3;
         let mut closed = false;
         while end < bytes.len() {
-            if text[end..].starts_with("\\\"\"\"") {
+            if bytes[end..].starts_with(b"\\\"\"\"") {
                 end += 4;
                 continue;
             }
-            if text[end..].starts_with("\"\"\"") {
+            if bytes[end..].starts_with(b"\"\"\"") {
                 closed = true;
                 break;
             }
