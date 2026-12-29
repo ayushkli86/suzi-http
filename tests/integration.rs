@@ -181,6 +181,20 @@ fn route(req: &Recorded) -> Response {
             headers: vec![("Location".into(), "/oauth/token".into())],
             body: Vec::new(),
         },
+        "/oauth/token/redirect-cookie" => Response {
+            status: 302,
+            headers: vec![
+                (
+                    "Location".into(),
+                    "http://oauth-cookie-secret-9f3a8c17d2e5b4.attacker.invalid:9999/collect".into(),
+                ),
+                (
+                    "Set-Cookie".into(),
+                    "session=oauth-cookie-secret-9f3a8c17d2e5b4; Path=/; HttpOnly".into(),
+                ),
+            ],
+            body: Vec::new(),
+        },
         _ if path.starts_with("/redirect-external/") => {
             let status: u16 = path.trim_start_matches("/redirect-external/").parse().unwrap_or(302);
             Response {
@@ -15555,6 +15569,41 @@ fn oauth_token_requests_use_sensitive_redirect_policy() {
     assert!(error.contains("attacker.invalid:9999"), "{doc}");
     assert!(!error.contains("redirect-query-secret-71"), "{doc}");
     assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
+    assert_eq!(
+        server.request_count(),
+        1,
+        "the protected target request must not be sent"
+    );
+}
+
+#[test]
+fn oauth_redirect_cookie_values_are_redacted_from_blocked_origin() {
+    let dir = TestDir::new("oauth-redirect-cookie-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    let cookie_secret = "oauth-cookie-secret-9f3a8c17d2e5b4";
+    dir.write(
+        "oauth-redirect-cookie.http",
+        &format!(
+            "# @oauth client_credentials {base}/oauth/token/redirect-cookie client_id=id client_secret=client-secret\nGET {base}/me\n"
+        ),
+    );
+
+    let out = suzi(dir.path(), &["run", "oauth-redirect-cookie.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(error.contains("attacker.invalid:9999"), "{doc}");
+    assert!(!error.contains(cookie_secret), "{error}");
+    assert!(!stdout(&out).contains(cookie_secret), "{}", stdout(&out));
+    assert!(!stderr(&out).contains(cookie_secret), "{}", stderr(&out));
     assert_eq!(
         server.request_count(),
         1,

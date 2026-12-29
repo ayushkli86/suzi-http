@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::body::ResolvedRequest;
 use super::redirect::{blocked_redirect_message, blocked_redirect_origin};
 use crate::parser::{OAuthDirective, OAuthGrant};
-use crate::redact::Redactor;
+use crate::redact::{Redactor, insert_cookie_value};
 use crate::vars::Vars;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -612,7 +612,7 @@ fn request_refreshed_oauth_token(
         }
     };
     let form = oauth_form_body(&form_grant);
-    let response = acquire_oauth_token(token_url, &form, client, timeout)?;
+    let response = acquire_oauth_token(token_url, &form, client, timeout, known_values)?;
     register_oauth_token_values(&response, known_values);
     Ok(response)
 }
@@ -682,7 +682,7 @@ fn acquire_cached_oauth_token(
         OAuthGrant::RefreshToken { refresh_token, .. } => Some(refresh_token.clone()),
         _ => None,
     };
-    let acquired = acquire_oauth_token(token_url, &form, client, timeout)?;
+    let acquired = acquire_oauth_token(token_url, &form, client, timeout, known_values)?;
     register_oauth_token_values(&acquired, known_values);
     let access_token = acquired.access_token.clone();
     let refresh_token = acquired.refresh_token.or(initial_refresh_token);
@@ -897,6 +897,7 @@ fn acquire_oauth_token(
     form_body: &str,
     client: &reqwest::blocking::Client,
     timeout: Option<Duration>,
+    known_values: &mut BTreeSet<String>,
 ) -> Result<OAuthTokenResponse, String> {
     let mut builder = client
         .post(token_url)
@@ -911,8 +912,21 @@ fn acquire_oauth_token(
     let response = builder
         .send()
         .map_err(|err| format!("OAuth token request failed: {err}"))?;
+    for header in response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+    {
+        if let Ok(value) = header.to_str() {
+            let cookie = value.split(';').next().unwrap_or(value);
+            if let Some((_, cookie_value)) = cookie.split_once('=') {
+                insert_cookie_value(cookie_value, known_values);
+            }
+        }
+    }
     if let Some(origin) = blocked_redirect_origin(&response) {
-        return Err(blocked_redirect_message(&origin));
+        let message = blocked_redirect_message(&origin);
+        return Err(Redactor::new(known_values.iter().cloned()).redact(&message));
     }
     let status = response.status();
     if !status.is_success() {
