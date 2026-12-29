@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Security
+
+- Requests carrying secrets or captured values stop at redirects that change scheme, host, or port; OAuth token requests use the same policy. Redirect diagnostics expose only the target origin, and automatic `Referer` forwarding is disabled.
+
 ## [2.4.0] - 2026-12-25
 
 ### Added

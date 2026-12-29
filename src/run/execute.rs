@@ -93,7 +93,7 @@ struct RequestState {
     known_values: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
-    clients: BTreeMap<u8, HttpClient>,
+    clients: BTreeMap<(u8, bool), HttpClient>,
 }
 
 impl RequestState {
@@ -245,19 +245,23 @@ fn capture_dependencies(tasks: &[(&RequestFile, &Request)], rows: usize) -> Vec<
 }
 
 fn ensure_client(
-    clients: &mut BTreeMap<u8, HttpClient>,
+    clients: &mut BTreeMap<(u8, bool), HttpClient>,
     redirect_limit: u8,
+    sensitive: bool,
     timeout_secs: u64,
     cacerts: &[reqwest::Certificate],
     client_identity: Option<&ClientIdentity>,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<(), RunFailure> {
-    if let std::collections::btree_map::Entry::Vacant(entry) = clients.entry(redirect_limit) {
+    if let std::collections::btree_map::Entry::Vacant(entry) =
+        clients.entry((redirect_limit, sensitive))
+    {
         let client = build_client(
             timeout_secs,
             cacerts,
             client_identity,
             redirect_limit,
+            sensitive,
             cookie_jar,
         )?;
         entry.insert(client);
@@ -377,6 +381,7 @@ fn execute_request(
                             ensure_client(
                                 &mut state.clients,
                                 DEFAULT_REDIRECTS,
+                                true,
                                 ctx.timeout_secs,
                                 ctx.cacerts,
                                 ctx.client_identity,
@@ -384,8 +389,8 @@ fn execute_request(
                             )?;
                             let oauth_client = state
                                 .clients
-                                .get(&DEFAULT_REDIRECTS)
-                                .expect("default redirect client built");
+                                .get(&(DEFAULT_REDIRECTS, true))
+                                .expect("sensitive OAuth redirect client built");
                             apply_oauth(
                                 oauth,
                                 &mut resolved,
@@ -401,7 +406,10 @@ fn execute_request(
                         None => Ok(None),
                     };
                     match oauth_result {
-                        Ok(oauth) => Ok((resolved, oauth, request)),
+                        Ok(oauth) => {
+                            resolved.sensitive |= oauth.is_some();
+                            Ok((resolved, oauth, request))
+                        }
                         Err(err) => Err((err, resolved.url)),
                     }
                 }
@@ -435,9 +443,11 @@ fn execute_request(
             Ok((resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
+                let oauth_sensitive = oauth.is_some();
                 ensure_client(
                     &mut state.clients,
                     DEFAULT_REDIRECTS,
+                    oauth_sensitive,
                     ctx.timeout_secs,
                     ctx.cacerts,
                     ctx.client_identity,
@@ -446,6 +456,7 @@ fn execute_request(
                 ensure_client(
                     &mut state.clients,
                     redirect_limit,
+                    resolved.sensitive,
                     ctx.timeout_secs,
                     ctx.cacerts,
                     ctx.client_identity,
@@ -453,12 +464,12 @@ fn execute_request(
                 )?;
                 let target_client = state
                     .clients
-                    .get(&redirect_limit)
-                    .expect("redirect client built");
+                    .get(&(redirect_limit, resolved.sensitive))
+                    .expect("request redirect client built");
                 let oauth_client = state
                     .clients
-                    .get(&DEFAULT_REDIRECTS)
-                    .expect("default redirect client built");
+                    .get(&(DEFAULT_REDIRECTS, oauth_sensitive))
+                    .expect("OAuth refresh client built");
                 let stream_mode = if request.directives.download.is_some() {
                     StreamMode::Off
                 } else if request.directives.stream {
@@ -931,7 +942,7 @@ pub fn run_file_groups_with_cancel(
         Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
-    let mut clients: BTreeMap<u8, HttpClient> = BTreeMap::new();
+    let mut clients: BTreeMap<(u8, bool), HttpClient> = BTreeMap::new();
     if options.dry_run || replay_dir.is_some() {
         if options.dry_run && client_identity.is_some() {
             build_client(
@@ -939,17 +950,19 @@ pub fn run_file_groups_with_cancel(
                 &cacerts,
                 client_identity.as_ref(),
                 DEFAULT_REDIRECTS,
+                false,
                 &cookie_jar,
             )?;
         }
     } else {
         clients.insert(
-            DEFAULT_REDIRECTS,
+            (DEFAULT_REDIRECTS, false),
             build_client(
                 timeout_secs,
                 &cacerts,
                 client_identity.as_ref(),
                 DEFAULT_REDIRECTS,
+                false,
                 &cookie_jar,
             )?,
         );

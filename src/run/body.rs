@@ -22,6 +22,8 @@ pub(super) struct ResolvedRequest {
     pub(super) body: Option<Vec<u8>>,
     pub(super) dry_body: Option<String>,
     pub(super) auth_values: Vec<String>,
+    /// True when a secret, capture, or credential is sent in this request.
+    pub(super) sensitive: bool,
     /// The method a `GRPC` request calls; its `body` is the protobuf message.
     pub(super) grpc: Option<prost_reflect::MethodDescriptor>,
 }
@@ -58,18 +60,18 @@ fn apply_basic_auth(
     headers: &mut Vec<(String, String)>,
     vars: &Vars<'_>,
     known: &mut BTreeSet<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, bool), String> {
     if has_header(headers, "authorization") {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
-    let user = vars.resolve(&auth.user, known)?;
+    let (user, _) = vars.resolve_inner(&auth.user, known)?;
     known.insert(user.clone());
-    let password = vars.resolve(&auth.password, known)?;
+    let (password, _) = vars.resolve_inner(&auth.password, known)?;
     known.insert(password.clone());
     let token = STANDARD.encode(format!("{user}:{password}"));
     known.insert(token.clone());
     headers.push(("Authorization".to_string(), format!("Basic {token}")));
-    Ok(vec![user, password, token])
+    Ok((vec![user, password, token], true))
 }
 
 pub(super) fn sanitize_fixture_bytes(raw: &[u8], values: &[String]) -> Vec<u8> {
@@ -259,14 +261,17 @@ fn resolve_message(
     mode: BodyMode,
 ) -> Result<ResolvedRequest, (String, String)> {
     // On error, carry the best URL available for the result (raw template if URL failed).
-    let url = match vars.resolve(&request.url_template, known) {
+    let (url, mut sensitive) = match vars.resolve_inner(&request.url_template, known) {
         Ok(url) => url,
         Err(err) => return Err((err, request.url_template.clone())),
     };
     let mut headers = Vec::with_capacity(request.headers.len());
     for (name, value) in &request.headers {
-        match vars.resolve(value, known) {
-            Ok(resolved) => {
+        match vars.resolve_inner(value, known) {
+            Ok((resolved, value_sensitive)) => {
+                sensitive |= value_sensitive
+                    || name.eq_ignore_ascii_case("cookie")
+                    || name.eq_ignore_ascii_case("authorization");
                 if name.eq_ignore_ascii_case("cookie") {
                     add_cookie_request_values(&resolved, known);
                 }
@@ -278,7 +283,12 @@ fn resolve_message(
     let auth_values = if mode == BodyMode::Live
         && let Some(auth) = &request.directives.auth
     {
-        apply_basic_auth(auth, &mut headers, vars, known).map_err(|err| (err, url.clone()))?
+        {
+            let (values, auth_sensitive) = apply_basic_auth(auth, &mut headers, vars, known)
+                .map_err(|err| (err, url.clone()))?;
+            sensitive |= auth_sensitive;
+            values
+        }
     } else {
         Vec::new()
     };
@@ -294,6 +304,7 @@ fn resolve_message(
         let mut dry_body = None;
         match mode {
             BodyMode::Live => {
+                sensitive = true;
                 let bytes = read_confined_file(base_dir, path, "body file")
                     .map_err(|err| (err, url.clone()))?;
                 body = Some(bytes);
@@ -311,6 +322,7 @@ fn resolve_message(
             body,
             dry_body,
             auth_values,
+            sensitive,
             grpc: None,
         });
     }
@@ -320,15 +332,19 @@ fn resolve_message(
         for directive in &request.directives.form {
             match directive {
                 FormPart::Field { name, value } => {
-                    let resolved = vars
-                        .resolve(value, known)
+                    let (resolved, value_sensitive) = vars
+                        .resolve_inner(value, known)
                         .map_err(|err| (err, url.clone()))?;
+                    sensitive |= value_sensitive;
                     parts.push(ResolvedFormPart::Field {
                         name: name.clone(),
                         value: resolved,
                     });
                 }
                 FormPart::File { name, path } => {
+                    if mode == BodyMode::Live {
+                        sensitive = true;
+                    }
                     let filename = sanitize_form_filename(path);
                     let (bytes, size) = match mode {
                         BodyMode::Live => {
@@ -389,13 +405,17 @@ fn resolve_message(
             body,
             dry_body,
             auth_values,
+            sensitive,
             grpc: None,
         });
     }
 
     let mut text_body = match &request.body {
-        Some(body) => match vars.resolve(body, known) {
-            Ok(resolved) => Some(resolved),
+        Some(body) => match vars.resolve_inner(body, known) {
+            Ok((resolved, body_sensitive)) => {
+                sensitive |= body_sensitive;
+                Some(resolved)
+            }
             Err(err) => return Err((err, url)),
         },
         None => None,
@@ -407,7 +427,10 @@ fn resolve_message(
         }
         let variables = match &request.directives.graphql_variables {
             Some(raw) => {
-                let resolved = vars.resolve(raw, known).map_err(|err| (err, url.clone()))?;
+                let (resolved, value_sensitive) = vars
+                    .resolve_inner(raw, known)
+                    .map_err(|err| (err, url.clone()))?;
+                sensitive |= value_sensitive;
                 let value: Value = serde_json::from_str(&resolved).map_err(|err| {
                     (
                         format!("invalid @graphql-variables JSON: {err}"),
@@ -422,7 +445,13 @@ fn resolve_message(
             None => None,
         };
         let operation = match &request.directives.graphql_operation {
-            Some(raw) => Some(vars.resolve(raw, known).map_err(|err| (err, url.clone()))?),
+            Some(raw) => {
+                let (resolved, value_sensitive) = vars
+                    .resolve_inner(raw, known)
+                    .map_err(|err| (err, url.clone()))?;
+                sensitive |= value_sensitive;
+                Some(resolved)
+            }
             None => None,
         };
         let mut json = format!("{{\"query\":{}", Value::String(query.to_string()));
@@ -469,6 +498,7 @@ fn resolve_message(
         body,
         dry_body,
         auth_values,
+        sensitive,
         grpc,
     })
 }
@@ -483,5 +513,51 @@ pub(super) fn set_authorization_header(resolved: &mut ResolvedRequest, token: &s
         *existing = value;
     } else {
         resolved.headers.push(("Authorization".to_string(), value));
+    }
+}
+
+#[cfg(test)]
+mod sensitivity_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::parser::parse_str;
+
+    fn resolve(
+        source: &str,
+        captures: &BTreeMap<String, String>,
+        store: &BTreeMap<String, String>,
+    ) -> bool {
+        let file = parse_str("sensitive.http", source).unwrap();
+        let vars = Vars::new(captures, &file.file_vars, store);
+        let mut known = BTreeSet::new();
+        let (resolved, _) = resolve_request(
+            &file.requests[0],
+            Path::new("."),
+            &vars,
+            &mut known,
+            BodyMode::Live,
+        )
+        .unwrap();
+        resolved.sensitive
+    }
+
+    #[test]
+    fn secrets_and_captures_are_tracked_in_url_headers_and_body() {
+        let captures = BTreeMap::from([("capture".to_string(), "captured-value".to_string())]);
+        let store = BTreeMap::from([("api".to_string(), "secret-value".to_string())]);
+        for source in [
+            "GET https://example.test/{{secret:api}}\n",
+            "GET https://example.test/\nX-Api-Key: {{secret:api}}\n",
+            "POST https://example.test/\n\n{{secret:api}}\n",
+            "GET https://example.test/{{capture}}\n",
+        ] {
+            assert!(resolve(source, &captures, &store), "{source}");
+        }
+        assert!(!resolve(
+            "GET https://example.test/plain\n",
+            &captures,
+            &store
+        ));
     }
 }

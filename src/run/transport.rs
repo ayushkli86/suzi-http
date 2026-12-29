@@ -15,6 +15,7 @@ use super::download::{DownloadOutcome, DownloadSpec, read_download_body};
 use super::execute::failure_result;
 use super::grpc::Channel;
 use super::oauth::{CachedOAuthToken, OAuthSession, refresh_cached_oauth_token};
+use super::redirect::{blocked_redirect_message, blocked_redirect_origin};
 use super::results::{
     DownloadResult, MAX_IN_MEMORY_BODY_BYTES, RequestResult, RequestTiming, ResponseResult,
     RunFailure, StreamResult, StreamSink,
@@ -174,6 +175,14 @@ fn send_target_request(
         let received = Instant::now();
         let phases = timing.insert(client.timing(started, received, &response));
         let status = response.status().as_u16();
+        if resolved.sensitive
+            && let Some(origin) = blocked_redirect_origin(&response)
+        {
+            return Err(TargetSendError::Final {
+                status: Some(status),
+                message: blocked_redirect_message(&origin),
+            });
+        }
         if attempt < attempts && is_retryable_status(status) {
             retry_after_ms = response
                 .headers()

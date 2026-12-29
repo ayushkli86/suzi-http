@@ -181,6 +181,14 @@ fn route(req: &Recorded) -> Response {
             headers: vec![("Location".into(), "/oauth/token".into())],
             body: Vec::new(),
         },
+        _ if path.starts_with("/redirect-external/") => {
+            let status: u16 = path.trim_start_matches("/redirect-external/").parse().unwrap_or(302);
+            Response {
+                status,
+                headers: vec![("Location".into(), "http://attacker.invalid:9999/collect?redirect-query-secret-71".into())],
+                body: Vec::new(),
+            }
+        }
         "/oauth/token/denied" => json_response(
             400,
             serde_json::json!({
@@ -15224,6 +15232,139 @@ GET {base}/redirect/1
     assert_eq!(
         targets,
         vec!["/oauth/token/redirect", "/oauth/token", "/redirect/1"]
+    );
+}
+
+#[test]
+fn sensitive_redirects_block_cross_origin_for_all_redirect_statuses_and_payload_locations() {
+    let dir = TestDir::new("sensitive-redirects");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "sensitive-redirect-secret-71";
+    dir.write(
+        ".suzi/secrets.local.toml",
+        &format!("[secrets]\napi = \"{secret}\"\n"),
+    );
+
+    let mut source = String::new();
+    let mut expected = Vec::new();
+    let body = "{\"token\":\"{{secret:api}}\"}";
+    for status in [301, 302, 303, 307, 308] {
+        source.push_str(&format!(
+            "# @name url-{status}\nGET {base}/redirect-external/{status}?token={{{{secret:api}}}}\n\n###\n"
+        ));
+        expected.push(status);
+        source.push_str(&format!(
+            "# @name header-{status}\nGET {base}/redirect-external/{status}\nX-Api-Key: {{{{secret:api}}}}\n\n###\n"
+        ));
+        expected.push(status);
+        source.push_str(&format!(
+            "# @name body-{status}\nPOST {base}/redirect-external/{status}\nContent-Type: application/json\n\n{body}\n\n###\n"
+        ));
+        expected.push(status);
+    }
+    dir.write("sensitive.http", &source);
+    let out = suzi(dir.path(), &["run", "sensitive.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), expected.len(), "{doc}");
+    for (result, status) in results.iter().zip(expected.iter().copied()) {
+        assert_eq!(result["status"], status, "{result}");
+        let error = result["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{result}"));
+        assert!(error.contains("blocked redirect"), "{error}");
+        assert!(error.contains("attacker.invalid:9999"), "{error}");
+        assert!(error.contains("secret or captured value"), "{error}");
+        assert!(!error.contains("redirect-query-secret-71"), "{error}");
+    }
+    assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
+    assert!(
+        !stdout(&out).contains("redirect-query-secret-71"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(server.request_count(), expected.len());
+}
+
+#[test]
+fn sensitive_same_origin_redirects_still_work_without_referer() {
+    let dir = TestDir::new("sensitive-same-origin-redirect");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "same-origin-secret-71";
+    dir.write(
+        ".suzi/secrets.local.toml",
+        &format!("[secrets]\napi = \"{secret}\"\n"),
+    );
+    dir.write(
+        "same-origin.http",
+        &format!("# @redirects 1\nGET {base}/redirect/1?token={{{{secret:api}}}}\nX-Api-Key: {{{{secret:api}}}}\n"),
+    );
+    let out = suzi(dir.path(), &["run", "same-origin.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    assert_eq!(doc["results"][0]["status"], 200, "{doc}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].headers.get("x-api-key").map(String::as_str),
+        Some(secret)
+    );
+    assert!(
+        !requests[1].headers.contains_key("referer"),
+        "{:?}",
+        requests[1].headers
+    );
+}
+
+#[test]
+fn oauth_token_requests_use_sensitive_redirect_policy() {
+    let dir = TestDir::new("oauth-sensitive-redirect");
+    let server = TestServer::start();
+    let base = server.base();
+    let secret = "oauth-redirect-secret-71";
+    dir.write(
+        ".suzi/secrets.local.toml",
+        &format!("[secrets]\napi = \"{secret}\"\n"),
+    );
+    dir.write(
+        "oauth-redirect.http",
+        &format!(
+            "# @oauth client_credentials {base}/redirect-external/302 client_id=id client_secret={{{{secret:api}}}}\nGET {base}/me\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "oauth-redirect.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(error.contains("attacker.invalid:9999"), "{doc}");
+    assert!(!error.contains("redirect-query-secret-71"), "{doc}");
+    assert!(!stdout(&out).contains(secret), "{}", stdout(&out));
+    assert_eq!(
+        server.request_count(),
+        1,
+        "the protected target request must not be sent"
     );
 }
 

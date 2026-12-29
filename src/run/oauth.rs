@@ -12,6 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::body::ResolvedRequest;
+use super::redirect::{blocked_redirect_message, blocked_redirect_origin};
 use crate::parser::{OAuthDirective, OAuthGrant};
 use crate::redact::Redactor;
 use crate::vars::Vars;
@@ -910,6 +911,9 @@ fn acquire_oauth_token(
     let response = builder
         .send()
         .map_err(|err| format!("OAuth token request failed: {err}"))?;
+    if let Some(origin) = blocked_redirect_origin(&response) {
+        return Err(blocked_redirect_message(&origin));
+    }
     let status = response.status();
     if !status.is_success() {
         return Err(format!(
