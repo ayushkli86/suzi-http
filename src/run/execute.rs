@@ -93,7 +93,7 @@ struct RequestState {
     known_values: BTreeSet<String>,
     token_cache: BTreeMap<String, CachedOAuthToken>,
     cookie_jar: Arc<crate::session::SessionCookieJar>,
-    clients: ClientCache,
+    clients: BTreeMap<(u8, bool), HttpClient>,
 }
 
 impl RequestState {
@@ -103,7 +103,7 @@ impl RequestState {
             known_values,
             token_cache: BTreeMap::new(),
             cookie_jar: Arc::new(crate::session::SessionCookieJar::new()),
-            clients: Vec::new(),
+            clients: BTreeMap::new(),
         }
     }
 
@@ -244,15 +244,8 @@ fn capture_dependencies(tasks: &[(&RequestFile, &Request)], rows: usize) -> Vec<
         .collect()
 }
 
-const MAX_CACHED_CLIENTS: usize = 4;
-
-type ClientKey = (u8, bool);
-
-/// Few recently used clients per worker, oldest first.
-type ClientCache = Vec<(ClientKey, HttpClient)>;
-
 fn ensure_client(
-    clients: &mut ClientCache,
+    clients: &mut BTreeMap<(u8, bool), HttpClient>,
     redirect_limit: u8,
     sensitive: bool,
     timeout_secs: u64,
@@ -260,32 +253,24 @@ fn ensure_client(
     client_identity: Option<&ClientIdentity>,
     cookie_jar: &Arc<crate::session::SessionCookieJar>,
 ) -> Result<(), RunFailure> {
-    let key = (redirect_limit, sensitive);
-    if let Some(index) = clients.iter().position(|(cached, _)| *cached == key) {
-        let entry = clients.remove(index);
-        clients.push(entry);
-        return Ok(());
+    if let std::collections::btree_map::Entry::Vacant(entry) =
+        clients.entry((redirect_limit, sensitive))
+    {
+        let client = build_client(
+            timeout_secs,
+            cacerts,
+            client_identity,
+            redirect_limit,
+            sensitive,
+            cookie_jar,
+        )?;
+        entry.insert(client);
     }
-    if clients.len() >= MAX_CACHED_CLIENTS {
-        clients.remove(0);
-    }
-    let client = build_client(
-        timeout_secs,
-        cacerts,
-        client_identity,
-        redirect_limit,
-        sensitive,
-        cookie_jar,
-    )?;
-    clients.push((key, client));
     Ok(())
 }
 
-fn cached_client(clients: &ClientCache, key: ClientKey) -> &HttpClient {
-    clients
-        .iter()
-        .find_map(|(cached, client)| (*cached == key).then_some(client))
-        .expect("redirect client built")
+fn cached_client(clients: &BTreeMap<(u8, bool), HttpClient>, key: (u8, bool)) -> &HttpClient {
+    clients.get(&key).expect("redirect client built")
 }
 
 type ExecutedRequest = (RequestResult, Option<Vec<u8>>, Vec<String>);
@@ -960,7 +945,7 @@ pub fn run_file_groups_with_cancel(
         Some(state) => crate::session::SessionCookieJar::from_cookies(state.cookies.clone()),
         None => crate::session::SessionCookieJar::new(),
     });
-    let clients: ClientCache = Vec::new();
+    let clients: BTreeMap<(u8, bool), HttpClient> = BTreeMap::new();
     if options.dry_run && client_identity.is_some() {
         build_client(
             timeout_secs,

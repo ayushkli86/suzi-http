@@ -1389,20 +1389,31 @@ fn url_has_sensitive_parts(url: &str) -> bool {
 }
 
 fn text_has_credential_shape(text: &str) -> bool {
-    if let Ok(value) = serde_json::from_str::<Value>(text)
-        && json_has_sensitive_value(&value)
-    {
-        return true;
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return json_has_sensitive_value(&value);
     }
-    SENSITIVE_FORM_PAIR
-        .captures_iter(text)
-        .any(|captures| !captures[1].is_empty())
+    let form_pair = text.split(['&', '?']).any(|pair| {
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        if value.is_empty() {
+            return false;
+        }
+        let key = key.trim();
+        let decoded = percent_decode(key);
+        crate::import::is_sensitive_key(decoded.as_deref().unwrap_or(key))
+    });
+    form_pair
+        || SENSITIVE_FORM_PAIR
+            .captures_iter(text)
+            .any(|captures| !captures[1].is_empty())
 }
 
 fn json_has_sensitive_value(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, nested)| {
-            (is_sensitive_key(key) && value_is_present(nested)) || json_has_sensitive_value(nested)
+            (crate::import::is_sensitive_key(key) && value_is_present(nested))
+                || json_has_sensitive_value(nested)
         }),
         Value::Array(items) => items.iter().any(json_has_sensitive_value),
         _ => false,

@@ -15876,7 +15876,7 @@ X-Api-Key: poll-blocked-secret-77
 }
 
 #[test]
-fn many_redirect_limits_work_with_bounded_client_cache() {
+fn many_redirect_limits_work_with_lazy_client_cache() {
     let dir = TestDir::new("many-redirect-limits");
     let server = TestServer::start();
     let base = server.base();

@@ -587,6 +587,9 @@ mod sensitivity_tests {
             "GET https://example.test/\nAuthorization: Bearer literal-token\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"literal-body-secret\"}\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"password\":\"abc\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"credentials\":\"literal-body-secret\"}\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"session_id\":\"literal-body-secret\"}\n",
+            "POST https://example.test/\nContent-Type: application/x-www-form-urlencoded\n\naccessToken=literal-body-secret\n",
             "@token = plain-file-variable\nGET https://example.test/?token={{token}}\n",
             "@api_key = plain-file-variable\nGET https://example.test/\nX-Api-Key: {{api_key}}\n",
         ] {
