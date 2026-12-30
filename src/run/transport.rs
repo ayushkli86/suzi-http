@@ -480,10 +480,11 @@ pub(super) fn run_live_resolved(
                 return Ok((result, None));
             }
             Err(TargetSendError::BlockedRedirect { status, origin }) => {
-                let mut origin_values = known_values.clone();
-                origin_values.extend(sensitive_literals.iter().cloned());
-                let origin =
-                    super::redirect::redact_known_case_insensitive(&origin, &origin_values);
+                let origin = super::redirect::redact_origin_with_literals(
+                    &origin,
+                    known_values,
+                    sensitive_literals,
+                );
                 let message = blocked_redirect_message(&origin);
                 let mut result = base(resolved.url);
                 result.status = status;

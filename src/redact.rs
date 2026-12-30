@@ -1531,10 +1531,11 @@ fn text_has_credential_shape_at(
     }
     let quoted = collect_sensitive_quoted_pairs(text, known, literals, depth.saturating_sub(1));
     let unquoted = collect_unquoted_sensitive_pairs(text, known, literals, depth.saturating_sub(1));
+    let xml = collect_sensitive_xml_elements(text, known, literals, depth.saturating_sub(1));
     let form_pattern = SENSITIVE_FORM_PAIR
         .captures_iter(text)
         .any(|captures| !captures[1].is_empty());
-    matched || quoted || unquoted || form_pattern
+    matched || quoted || unquoted || xml || form_pattern
 }
 
 /// Scan valid JSON with a streaming visitor so duplicate keys and every array element are visited.
@@ -1670,6 +1671,91 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
         }
         Ok(matched)
     }
+}
+
+fn collect_sensitive_xml_elements(
+    text: &str,
+    known: &mut BTreeSet<String>,
+    literals: &mut BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut matched = false;
+    while let Some(relative) = text[index..].find('<') {
+        let start = index + relative;
+        let mut cursor = start + 1;
+        if cursor >= bytes.len() {
+            break;
+        }
+        if matches!(bytes[cursor], b'/' | b'!' | b'?') {
+            index = start + 1;
+            continue;
+        }
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_alphanumeric()
+                || matches!(bytes[cursor], b'_' | b'-' | b':' | b'.'))
+        {
+            cursor += 1;
+        }
+        if cursor == name_start {
+            index = start + 1;
+            continue;
+        }
+        let name = &text[name_start..cursor];
+        let local = name.rsplit(':').next().unwrap_or(name);
+        let mut quote: Option<u8> = None;
+        let mut tag_end = cursor;
+        while tag_end < bytes.len() {
+            let byte = bytes[tag_end];
+            if let Some(current) = quote {
+                if byte == current {
+                    quote = None;
+                }
+                tag_end += 1;
+                continue;
+            }
+            match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'>' => break,
+                _ => {}
+            }
+            tag_end += 1;
+        }
+        if tag_end >= bytes.len() {
+            break;
+        }
+        if !crate::import::is_sensitive_key(local) {
+            index = tag_end + 1;
+            continue;
+        }
+        if tag_end > 0 && bytes[tag_end - 1] == b'/' {
+            index = tag_end + 1;
+            continue;
+        }
+        let closing_prefix = format!("</{name}");
+        let Some(close_relative) = text[tag_end + 1..].find(&closing_prefix) else {
+            index = tag_end + 1;
+            continue;
+        };
+        let close_start = tag_end + 1 + close_relative;
+        let Some(close_end) = text[close_start..].find('>') else {
+            break;
+        };
+        let content = &text[tag_end + 1..close_start];
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            matched = true;
+            insert_credential(trimmed, known);
+            record_literal(trimmed, literals);
+            if depth > 0 {
+                matched |= text_has_credential_shape_at(trimmed, known, literals, depth - 1);
+            }
+        }
+        index = close_start + close_end + 1;
+    }
+    matched
 }
 
 fn collect_sensitive_quoted_pairs(

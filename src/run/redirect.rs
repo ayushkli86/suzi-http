@@ -86,6 +86,55 @@ pub(super) fn redact_known_case_insensitive(text: &str, known_values: &BTreeSet<
     redacted
 }
 
+/// Redact literal sensitive values from attacker-controlled origins or URLs, using boundaries for
+/// short values so single characters do not rewrite unrelated text.
+pub(super) fn redact_origin_with_literals(
+    text: &str,
+    known_values: &BTreeSet<String>,
+    literals: &BTreeSet<String>,
+) -> String {
+    let redacted = redact_known_case_insensitive(text, known_values);
+    let mut needles: Vec<String> = literals
+        .iter()
+        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    needles.dedup();
+    let mut result = redacted;
+    for needle in &needles {
+        result = replace_case_insensitive_bounded(&result, needle);
+    }
+    result
+}
+
+fn replace_case_insensitive_bounded(haystack: &str, needle_lower: &str) -> String {
+    let lower = haystack.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0;
+    let mut pos = 0;
+    while let Some(offset) = lower[pos..].find(needle_lower) {
+        let start = pos + offset;
+        let end = start + needle_lower.len();
+        let boundary_before = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let boundary_after = end == lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
+        if boundary_before && boundary_after {
+            out.push_str(&haystack[last..start]);
+            out.push_str("***");
+            last = end;
+            pos = end;
+        } else {
+            pos = start + needle_lower.len().min(1);
+        }
+    }
+    if last == 0 {
+        return haystack.to_string();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
 fn replace_case_insensitive(haystack: &str, needle_lower: &str) -> String {
     let lower = haystack.to_ascii_lowercase();
     let mut out = String::with_capacity(haystack.len());

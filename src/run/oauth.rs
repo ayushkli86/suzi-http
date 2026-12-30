@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::body::ResolvedRequest;
 use super::redirect::{
-    blocked_redirect_message, blocked_redirect_origin, redact_known_case_insensitive,
+    blocked_redirect_message, blocked_redirect_origin, redact_origin_with_literals,
 };
 use crate::parser::{OAuthDirective, OAuthGrant};
 use crate::redact::{Redactor, collect_lowercased_values};
@@ -938,14 +938,13 @@ fn acquire_oauth_token(
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
-    let response = builder
-        .send()
-        .map_err(|err| format!("OAuth token request failed: {err}"))?;
+    let response = builder.send().map_err(|err| {
+        let message = format!("OAuth token request failed: {err}");
+        redact_origin_with_literals(&message, known_values, &literals)
+    })?;
     cookie_jar.add_known_values(known_values);
     if let Some(origin) = blocked_redirect_origin(&response) {
-        let mut origin_values = known_values.clone();
-        origin_values.extend(literals.iter().cloned());
-        let origin = redact_known_case_insensitive(&origin, &origin_values);
+        let origin = redact_origin_with_literals(&origin, known_values, &literals);
         let message = blocked_redirect_message(&origin);
         collect_lowercased_values(&message, known_values);
         return Err(Redactor::new(known_values.iter().cloned()).redact(&message));

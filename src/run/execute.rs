@@ -1219,11 +1219,9 @@ pub fn run_file_groups_with_cancel(
         explain_uncaptured(&mut results, &tasks);
     }
 
-    let mut error_redaction = state.known_values.clone();
-    error_redaction.extend(state.sensitive_literals.iter().cloned());
     for result in &mut results {
         if let Some(error) = &mut result.error {
-            *error = super::redirect::redact_known_case_insensitive(error, &error_redaction);
+            *error = super::redirect::redact_known_case_insensitive(error, &state.known_values);
         }
     }
 

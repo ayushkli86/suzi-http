@@ -17250,6 +17250,154 @@ fn short_literal_credentials_are_redacted_in_blocked_redirect_origins() {
 }
 
 #[test]
+fn xml_sensitive_element_blocks_cross_origin_redirect() {
+    let dir = TestDir::new("xml-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    dir.write(
+        "xml.http",
+        &format!(
+            "POST {}/redirect-to-port-307?port={}\nContent-Type: application/xml\n\n<login><password>LiteralXmlSecret91</password></login>\n",
+            source.base(),
+            target.addr.port()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "xml.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{error}");
+    assert!(
+        error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+        "{error}"
+    );
+    assert_eq!(source.request_count(), 1);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn x_prefixed_sensitive_credentials_block_cross_origin_redirect() {
+    let dir = TestDir::new("x-prefixed-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let port = target.addr.port();
+    dir.write(
+        "x-prefixed.http",
+        &format!(
+            "\
+# @name header
+GET {}/redirect-to-port-307?port={port}
+X-Access-Key: LiteralXAccessSecret91
+
+###
+# @name query
+GET {}/redirect-to-port-307?x-access-key=LiteralXAccessSecret91&port={port}
+
+###
+# @name body
+POST {}/redirect-to-port-307?port={port}
+Content-Type: application/json
+
+{{\"x-access-key\":\"LiteralXAccessSecret91\"}}
+",
+            source.base(),
+            source.base(),
+            source.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "x-prefixed.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "{doc}");
+    for result in results {
+        assert_eq!(result["status"], 307, "{result}");
+        let error = result["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{result}");
+        assert!(error.contains(&format!("127.0.0.1:{port}")), "{result}");
+    }
+    assert_eq!(source.request_count(), 3);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn short_literal_credentials_do_not_corrupt_unrelated_errors() {
+    let dir = TestDir::new("short-literal-error-prose");
+    let server = TestServer::start();
+    dir.write(
+        "short-errors.http",
+        &format!(
+            "\
+# @name blocked
+GET {}/redirect-external-short/302?token=a
+
+###
+# @name transport
+GET http://127.0.0.1:9/?token=a
+",
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "short-errors.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let blocked = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        blocked.contains("blocked redirect to `http://abc.attacker.invalid:9999`"),
+        "{blocked}"
+    );
+    assert!(
+        blocked.contains("because this request carries"),
+        "{blocked}"
+    );
+    assert!(!blocked.contains("***tt"), "{blocked}");
+    let transport = doc["results"][1]["error"].as_str().unwrap_or("");
+    assert!(transport.contains("failed"), "{transport}");
+    assert!(!transport.contains("f***iled"), "{transport}");
+}
+
+#[test]
+fn oauth_transport_error_redacts_short_literal_token_url_credentials() {
+    let dir = TestDir::new("oauth-short-transport-redaction");
+    dir.write(
+        "oauth-short.http",
+        "# @oauth client_credentials http://127.0.0.1:9/token?token=AbC client_id=id client_secret=secret123456\nGET http://127.0.0.1:9/me\n",
+    );
+    let out = suzi(dir.path(), &["run", "oauth-short.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("OAuth token request failed"), "{doc}");
+    assert!(!error.contains("AbC"), "{error}");
+    assert!(!stdout(&out).contains("AbC"), "{}", stdout(&out));
+    assert!(!stderr(&out).contains("AbC"), "{}", stderr(&out));
+}
+
+#[test]
 fn invalid_or_duplicate_redirect_directives_exit_2_before_http() {
     let dir = TestDir::new("redirects-invalid");
     let server = TestServer::start();
