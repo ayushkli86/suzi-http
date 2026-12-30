@@ -68,6 +68,8 @@ fn origin_label(url: &Url) -> String {
     format!("{}://{authority}", url.scheme())
 }
 
+const MIN_BOUNDED_LITERAL_LEN: usize = 6;
+
 /// Redact known values from rendered text, matching case-insensitively without adding short
 /// lowercase strings to the run's global known values. Host parsing lowercases hostnames.
 pub(super) fn redact_known_case_insensitive(text: &str, known_values: &BTreeSet<String>) -> String {
@@ -81,9 +83,37 @@ pub(super) fn redact_known_case_insensitive(text: &str, known_values: &BTreeSet<
     needles.dedup();
     let mut redacted = text.to_string();
     for needle in &needles {
-        redacted = replace_case_insensitive(&redacted, needle);
+        redacted = if needle.len() < MIN_BOUNDED_LITERAL_LEN {
+            replace_case_insensitive_bounded(&redacted, needle)
+        } else {
+            replace_case_insensitive(&redacted, needle)
+        };
     }
     redacted
+}
+
+/// Redact only the attacker-controlled blocked-redirect origin, leaving the static hint prose intact.
+pub(super) fn redact_blocked_error_message(
+    error: &str,
+    known_values: &BTreeSet<String>,
+    literals: &BTreeSet<String>,
+) -> String {
+    const PREFIX: &str = "blocked redirect to `";
+    let Some(start) = error.find(PREFIX) else {
+        return error.to_string();
+    };
+    let origin_start = start + PREFIX.len();
+    let Some(relative_end) = error[origin_start..].find('`') else {
+        return error.to_string();
+    };
+    let origin_end = origin_start + relative_end;
+    let redacted =
+        redact_origin_with_literals(&error[origin_start..origin_end], known_values, literals);
+    let mut out = String::with_capacity(error.len());
+    out.push_str(&error[..origin_start]);
+    out.push_str(&redacted);
+    out.push_str(&error[origin_end..]);
+    out
 }
 
 /// Redact literal sensitive values from attacker-controlled origins or URLs, using boundaries for

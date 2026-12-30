@@ -488,6 +488,22 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerxmlentity/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalxmlentity91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerstrayquote/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-set-short-cookie" => Response {
             status: 302,
             headers: vec![
@@ -567,6 +583,7 @@ fn route(req: &Recorded) -> Response {
         "/capture-lowercase" => {
             json_response(200, r#"{"token":"LowerCase-Body-Secret-91aF"}"#)
         }
+        "/capture-short" => json_response(200, r#"{"id":"To"}"#),
         "/collect" => json_response(200, "redirect reached"),
         "/oauth/token/denied" => json_response(
             400,
@@ -16554,7 +16571,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 16] = [
+    let cases: [(&str, &str, &[&str]); 19] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16643,6 +16660,21 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "xml-cdata.http",
             "POST {base}/redirect-external-lowerxmlcdata/302\nContent-Type: application/xml\n\n<login><password><![CDATA[LiteralCdata91]]></password></login>\n",
             &["LiteralCdata91", "literalcdata91"],
+        ),
+        (
+            "xml-element-entity.http",
+            "POST {base}/redirect-external-lowerxmlentity/302\nContent-Type: application/xml\n\n<login><password>Literal&#88;mlEntity91</password></login>\n",
+            &["LiteralXmlEntity91", "literalxmlentity91"],
+        ),
+        (
+            "xml-attribute-entity.http",
+            "POST {base}/redirect-external-lowerxmlentity/302\nContent-Type: application/xml\n\n<login password=\"Literal&#88;mlEntity91\">\n",
+            &["LiteralXmlEntity91", "literalxmlentity91"],
+        ),
+        (
+            "stray-quote.http",
+            "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: text/plain\n\nprefix \"oops {\"password\":\"LiteralSecret91\"}\n",
+            &["LiteralSecret91", "literalsecret91"],
         ),
     ];
     for (file, source, needles) in cases {
@@ -17280,15 +17312,73 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
     let dir = TestDir::new("xml-redirect");
     let source = TestServer::start();
     let target = TestServer::start();
+    let bodies = [
+        (
+            "<login><password>LiteralXmlSecret91</password></login>",
+            "element",
+        ),
+        (
+            "<login><password value=\"LiteralXmlValueSecret91\"/></login>",
+            "self-closing-attribute",
+        ),
+        (
+            "<login><password value=\"LiteralXmlValueSecret91\"></password></login>",
+            "attribute",
+        ),
+    ];
+    for (body, name) in bodies {
+        let file = format!("xml-{name}.http");
+        dir.write(
+            &file,
+            &format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: application/xml\n\n{body}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi(dir.path(), &["run", &file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{name}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{name}: {error}");
+        assert!(
+            error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+            "{name}: {error}"
+        );
+    }
+    assert_eq!(source.request_count(), 3);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn raw_multipart_password_part_blocks_cross_origin_redirect() {
+    let dir = TestDir::new("multipart-redirect");
+    let source = TestServer::start();
+    let target = TestServer::start();
     dir.write(
-        "xml.http",
+        "multipart.http",
         &format!(
-            "POST {}/redirect-to-port-307?port={}\nContent-Type: application/xml\n\n<login><password>LiteralXmlSecret91</password></login>\n",
+            "\
+POST {}/redirect-to-port-307?port={}
+Content-Type: multipart/form-data; boundary=boundary
+
+--boundary
+Content-Disposition: form-data; name=\"password\"
+
+LiteralMultipartSecret91
+--boundary--
+",
             source.base(),
             target.addr.port()
         ),
     );
-    let out = suzi(dir.path(), &["run", "xml.http", "--json"]);
+    let out = suzi(dir.path(), &["run", "multipart.http", "--json"]);
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -17305,6 +17395,53 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
     );
     assert_eq!(source.request_count(), 1);
     assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn short_mixed_case_capture_does_not_corrupt_error_prose() {
+    let dir = TestDir::new("short-capture-error-prose");
+    let server = TestServer::start();
+    dir.write(
+        "capture-prose.http",
+        &format!(
+            "\
+# @name capture
+# @capture id = jsonpath $.id
+# @assert status == 200
+GET {}/capture-short
+
+###
+# @name blocked
+GET {}/redirect-external-short/302
+X-Api-Key: OtherSecret-91
+
+###
+# @name transport
+GET http://127.0.0.1:9/
+",
+            server.base(),
+            server.base()
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "capture-prose.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let blocked = doc["results"][1]["error"].as_str().unwrap_or("");
+    assert!(
+        blocked.contains("blocked redirect to `http://abc.attacker.invalid:9999`"),
+        "{blocked}"
+    );
+    assert!(blocked.contains("to the trusted origin"), "{blocked}");
+    assert!(!blocked.contains("*** the trusted origin"), "{blocked}");
+    let transport = doc["results"][2]["error"].as_str().unwrap_or("");
+    assert!(transport.contains("failed"), "{transport}");
+    assert!(!transport.contains("f***iled"), "{transport}");
 }
 
 #[test]

@@ -1221,7 +1221,11 @@ pub fn run_file_groups_with_cancel(
 
     for result in &mut results {
         if let Some(error) = &mut result.error {
-            *error = super::redirect::redact_known_case_insensitive(error, &state.known_values);
+            *error = super::redirect::redact_blocked_error_message(
+                error,
+                &state.known_values,
+                &state.sensitive_literals,
+            );
         }
     }
 
