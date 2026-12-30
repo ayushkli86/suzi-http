@@ -1363,7 +1363,62 @@ fn collect_request_credentials_into(
         return matched;
     };
     matched |= text_has_credential_shape(body, known, literals);
+    if let Some(boundary) = multipart_boundary(headers) {
+        matched |= collect_multipart_field_values(body, &boundary, known, literals);
+    }
     matched
+}
+
+pub fn register_sensitive_form_field(
+    name: &str,
+    value: &str,
+    known: &mut BTreeSet<String>,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    if crate::import::is_sensitive_key(name) {
+        if value.is_empty() {
+            return false;
+        }
+        insert_credential(value, known);
+        record_literal(value, literals);
+        let xml = decode_xml_entities(value);
+        if xml != value {
+            insert_credential(&xml, known);
+            record_literal(&xml, literals);
+        }
+        for segment in value.split(['&', ';', ',', '\n', '\r']) {
+            let segment = segment.trim();
+            if !segment.is_empty() {
+                insert_credential(segment, known);
+                record_literal(segment, literals);
+            }
+        }
+        return true;
+    }
+    let field = format!("{name}={value}");
+    request_has_credentials("", &[], Some(&field), known, literals)
+}
+
+fn multipart_boundary(headers: &[(String, String)]) -> Option<String> {
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        let lower = value.to_ascii_lowercase();
+        let Some(position) = lower.find("boundary=") else {
+            continue;
+        };
+        let rest = &value[position + "boundary=".len()..];
+        let boundary = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.split('"').next().unwrap_or("")
+        } else {
+            rest.split([';', ' ', '\t']).next().unwrap_or("")
+        };
+        if !boundary.is_empty() {
+            return Some(boundary.to_string());
+        }
+    }
+    None
 }
 
 /// True when the resolved request materials contain a recognizable credential, including literal
@@ -1386,12 +1441,13 @@ pub fn request_has_credentials(
 /// Register live file-body text so credentials or plain secrets echoed in output are redacted.
 pub fn register_file_body_bytes(
     bytes: &[u8],
+    headers: &[(String, String)],
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
 ) {
     const MAX_REGISTERED_FILE_CHARS: usize = 4096;
     let text = String::from_utf8_lossy(bytes).replace('\u{FFFD}', "\n");
-    let _ = request_has_credentials("", &[], Some(&text), known, literals);
+    let _ = request_has_credentials("", headers, Some(&text), known, literals);
     let trimmed = text.trim();
     if trimmed.len() <= MAX_REGISTERED_FILE_CHARS {
         let _ = insert_generic_secret(trimmed, known);
@@ -1535,91 +1591,78 @@ fn text_has_credential_shape_at(
     let quoted = collect_sensitive_quoted_pairs(text, known, literals, depth.saturating_sub(1));
     let unquoted = collect_unquoted_sensitive_pairs(text, known, literals, depth.saturating_sub(1));
     let xml = collect_sensitive_xml_elements(text, known, literals, depth.saturating_sub(1));
-    let multipart = collect_multipart_field_values(text, known, literals, depth.saturating_sub(1));
     let form_pattern = SENSITIVE_FORM_PAIR
         .captures_iter(text)
         .any(|captures| !captures[1].is_empty());
-    matched || quoted || unquoted || xml || multipart || form_pattern
+    matched || quoted || unquoted || xml || form_pattern
 }
 
 fn collect_multipart_field_values(
     text: &str,
+    boundary: &str,
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
-    depth: usize,
 ) -> bool {
     const HEADER: &str = "content-disposition:";
-    let lower = text.to_ascii_lowercase();
-    let mut search = 0;
+    let delimiter = format!("--{boundary}");
     let mut matched = false;
-    while let Some(relative) = lower[search..].find(HEADER) {
-        let header_start = search + relative;
-        let Some(newline) = text[header_start..].find('\n') else {
+    for chunk in text.split(&delimiter).skip(1) {
+        if chunk.starts_with("--") {
             break;
+        }
+        let chunk = chunk.trim_start_matches(['\r', '\n']);
+        let (header_block, content_start) = if let Some(position) = chunk.find("\r\n\r\n") {
+            (&chunk[..position], position + 4)
+        } else if let Some(position) = chunk.find("\n\n") {
+            (&chunk[..position], position + 2)
+        } else {
+            continue;
         };
-        let line_end = header_start + newline;
-        let line = text[header_start..line_end].trim_end_matches('\r');
-        let header_args = line.get(HEADER.len()..).unwrap_or("");
-        let field_name = header_args.split(';').find_map(|segment| {
-            let (key, value) = segment.split_once('=')?;
-            key.trim().eq_ignore_ascii_case("name").then(|| {
-                value
-                    .trim()
-                    .trim_matches(|ch| ch == '"' || ch == '\'')
-                    .to_string()
+        let field_name = header_block.lines().find_map(|line| {
+            let line = line.trim_end_matches('\r');
+            let prefix = line.get(..HEADER.len())?;
+            if !prefix.eq_ignore_ascii_case(HEADER) {
+                return None;
+            }
+            let args = line.get(HEADER.len()..)?;
+            args.split(';').find_map(|segment| {
+                let (key, value) = segment.split_once('=')?;
+                key.trim().eq_ignore_ascii_case("name").then(|| {
+                    value
+                        .trim()
+                        .trim_matches(|ch| ch == '"' || ch == '\'')
+                        .to_string()
+                })
             })
         });
-        search = line_end + 1;
         let Some(name) = field_name else {
             continue;
         };
         if !crate::import::is_sensitive_key(&name) {
             continue;
         }
-        let after_line = line_end + 1;
-        let content_start = if text[after_line..].starts_with("\r\n") {
-            Some(after_line + 2)
-        } else if text[after_line..].starts_with('\n') {
-            Some(after_line + 1)
-        } else if let Some(relative) = text[after_line..].find("\r\n\r\n") {
-            Some(after_line + relative + 4)
-        } else {
-            text[after_line..]
-                .find("\n\n")
-                .map(|relative| after_line + relative + 2)
-        };
-        let Some(content_start) = content_start else {
-            continue;
-        };
-        let boundary = text[content_start..]
-            .find("\r\n--")
-            .map(|relative| content_start + relative)
-            .or_else(|| {
-                text[content_start..]
-                    .find("\n--")
-                    .map(|relative| content_start + relative)
-            });
-        let (value, has_boundary) = match boundary {
-            Some(content_end) => (text[content_start..content_end].trim(), true),
-            None => {
-                let line_end = text[content_start..]
-                    .find('\n')
-                    .map(|relative| content_start + relative)
-                    .unwrap_or(text.len());
-                (text[content_start..line_end].trim(), false)
-            }
-        };
-        if !value.is_empty() {
-            matched = true;
-            insert_credential(value, known);
-            record_literal(value, literals);
-            if depth > 0 {
-                matched |= text_has_credential_shape_at(value, known, literals, depth - 1);
-            }
-        }
-        if !has_boundary {
+        let value = chunk[content_start..].trim_end_matches(['\r', '\n']).trim();
+        if value.is_empty() {
             continue;
         }
+        matched = true;
+        insert_credential(value, known);
+        record_literal(value, literals);
+        if value.len() <= 4096 {
+            for line in value.lines() {
+                let line = line.trim();
+                if !line.is_empty() {
+                    let _ = insert_generic_secret(line, known);
+                    record_literal(line, literals);
+                }
+                let stripped = line.trim_start_matches('-').trim();
+                if !stripped.is_empty() && stripped != line {
+                    let _ = insert_generic_secret(stripped, known);
+                    record_literal(stripped, literals);
+                }
+            }
+        }
+        matched |= text_has_credential_shape_at(value, known, literals, value.len().max(1));
     }
     matched
 }
@@ -1856,6 +1899,25 @@ fn register_xml_value(
     matched
 }
 
+fn find_xml_closing_tag(text: &str, start: usize, closing_prefix: &str) -> Option<usize> {
+    let mut index = start;
+    while index < text.len() {
+        let rest = &text[index..];
+        if rest.starts_with("<!--") {
+            index += rest.find("-->")? + 3;
+        } else if rest.starts_with("<![CDATA[") {
+            index += rest.find("]]>")? + 3;
+        } else if rest.starts_with(closing_prefix) {
+            return Some(index);
+        } else if rest.starts_with('<') {
+            index += rest.find('>')? + 1;
+        } else {
+            index += rest.find('<')?;
+        }
+    }
+    None
+}
+
 fn extract_xml_parts(content: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(content.len());
     let mut comments = Vec::new();
@@ -1965,11 +2027,10 @@ fn collect_sensitive_xml_elements(
             continue;
         }
         let closing_prefix = format!("</{name}");
-        let Some(close_relative) = text[tag_end + 1..].find(&closing_prefix) else {
+        let Some(close_start) = find_xml_closing_tag(text, tag_end + 1, &closing_prefix) else {
             index = tag_end + 1;
             continue;
         };
-        let close_start = tag_end + 1 + close_relative;
         let Some(close_end) = text[close_start..].find('>') else {
             break;
         };

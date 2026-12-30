@@ -107,13 +107,34 @@ pub(super) fn redact_blocked_error_message(
         return error.to_string();
     };
     let origin_end = origin_start + relative_end;
-    let redacted =
-        redact_origin_with_literals(&error[origin_start..origin_end], known_values, literals);
+    let redacted = redact_blocked_origin(&error[origin_start..origin_end], known_values, literals);
     let mut out = String::with_capacity(error.len());
     out.push_str(&error[..origin_start]);
     out.push_str(&redacted);
     out.push_str(&error[origin_end..]);
     out
+}
+
+/// Redact literal sensitive values from blocked-redirect origins, allowing over-redaction inside
+/// the attacker-controlled origin label so embedded short values are still hidden.
+pub(super) fn redact_blocked_origin(
+    text: &str,
+    known_values: &BTreeSet<String>,
+    literals: &BTreeSet<String>,
+) -> String {
+    let mut result = redact_known_case_insensitive(text, known_values);
+    let mut needles: Vec<String> = literals
+        .iter()
+        .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    needles.dedup();
+    for needle in &needles {
+        result = replace_case_insensitive(&result, needle);
+    }
+    result
 }
 
 /// Redact literal sensitive values from attacker-controlled origins or URLs, using boundaries for

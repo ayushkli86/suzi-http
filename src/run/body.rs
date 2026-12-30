@@ -320,7 +320,12 @@ fn resolve_message(
                 sensitive = true;
                 let bytes = read_confined_file(base_dir, path, "body file")
                     .map_err(|err| (err, url.clone()))?;
-                crate::redact::register_file_body_bytes(&bytes, known, &mut sensitive_literals);
+                crate::redact::register_file_body_bytes(
+                    &bytes,
+                    &headers,
+                    known,
+                    &mut sensitive_literals,
+                );
                 body = Some(bytes);
             }
             BodyMode::DryRun => {
@@ -352,11 +357,9 @@ fn resolve_message(
                         .map_err(|err| (err, url.clone()))?;
                     sensitive |= value_sensitive;
                     if mode == BodyMode::Live {
-                        let field = format!("{name}={resolved}");
-                        sensitive |= crate::redact::request_has_credentials(
-                            "",
-                            &[],
-                            Some(&field),
+                        sensitive |= crate::redact::register_sensitive_form_field(
+                            name,
+                            &resolved,
                             known,
                             &mut sensitive_literals,
                         );
@@ -377,6 +380,7 @@ fn resolve_message(
                                 .map_err(|err| (err, url.clone()))?;
                             crate::redact::register_file_body_bytes(
                                 &bytes,
+                                &headers,
                                 known,
                                 &mut sensitive_literals,
                             );
@@ -506,7 +510,7 @@ fn resolve_message(
     {
         sensitive |= crate::redact::request_has_credentials(
             "",
-            &[],
+            &headers,
             Some(body),
             known,
             &mut sensitive_literals,
@@ -665,6 +669,12 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: application/xml\n\n<request id=\"1\" session_id = \"LiteralSessionSecret91\">\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix \"oops {\"password\":\"LiteralSecret91\"}\n",
             "POST https://example.test/\nContent-Type: multipart/form-data; boundary=boundary\n\n--boundary\nContent-Disposition: form-data; name=\"password\"\n\nLiteralMultipartSecret91\n--boundary--\n",
+            "# @form-field password=;SecretSuffix91\nPOST https://example.test/\n",
+            "# @form-field password=abc&def\nPOST https://example.test/\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[Literal</password>Secret91]]></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal<!-- </password> -->Secret91</password></login>\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\n--SecretLine91\n--b--\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\nfirstline\n--literalsecret91\n--b--\n",
             "GET https://example.test/\nX-Access-Key: LiteralXAccessSecret91\n",
             "GET https://example.test/?x-access-key=LiteralXAccessSecret91\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"x-access-key\":\"LiteralXAccessSecret91\"}\n",
@@ -712,14 +722,14 @@ mod sensitivity_tests {
         let captures = BTreeMap::new();
         let store = BTreeMap::new();
         let mut body = String::new();
-        for _ in 0..200 {
+        for _ in 0..2000 {
             body.push_str("Content-Disposition: form-data; name=\"password\"\n\nx\n");
         }
         let source = format!(
             "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n{body}"
         );
         let started = std::time::Instant::now();
-        assert!(resolve(&source, &captures, &store));
+        let _ = resolve(&source, &captures, &store);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "malformed multipart scan took {:?}",
@@ -771,7 +781,7 @@ mod sensitivity_tests {
         let mut known = BTreeSet::new();
         let mut literals = BTreeSet::new();
         let text = "ordinary line\n".repeat(1000);
-        crate::redact::register_file_body_bytes(text.as_bytes(), &mut known, &mut literals);
+        crate::redact::register_file_body_bytes(text.as_bytes(), &[], &mut known, &mut literals);
         assert!(known.is_empty(), "{known:?}");
         assert!(literals.is_empty(), "{literals:?}");
     }

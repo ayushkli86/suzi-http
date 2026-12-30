@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 
 use super::body::ResolvedRequest;
 use super::redirect::{
-    blocked_redirect_message, blocked_redirect_origin, redact_origin_with_literals,
+    blocked_redirect_message, blocked_redirect_origin, redact_blocked_origin,
+    redact_origin_with_literals,
 };
 use crate::parser::{OAuthDirective, OAuthGrant};
 use crate::redact::{Redactor, collect_lowercased_values};
@@ -944,7 +945,7 @@ fn acquire_oauth_token(
     })?;
     cookie_jar.add_known_values(known_values);
     if let Some(origin) = blocked_redirect_origin(&response) {
-        let origin = redact_origin_with_literals(&origin, known_values, &literals);
+        let origin = redact_blocked_origin(&origin, known_values, &literals);
         let message = blocked_redirect_message(&origin);
         collect_lowercased_values(&message, known_values);
         return Err(Redactor::new(known_values.iter().cloned()).redact(&message));

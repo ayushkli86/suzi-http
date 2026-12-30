@@ -528,6 +528,38 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerdashline/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://secretline91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowersuffix/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://secretsuffix91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerdef/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://def.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-embeddedabc/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://xabc.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-set-short-cookie" => Response {
             status: 302,
             headers: vec![
@@ -16595,7 +16627,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 24] = [
+    let cases: [(&str, &str, &[&str]); 26] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16724,6 +16756,16 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "xml-inline-comment.http",
             "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: application/xml\n\n<login><password>Literal<!-- keep -->Secret91</password></login>\n",
             &["LiteralSecret91", "literalsecret91"],
+        ),
+        (
+            "multipart-dash-line.http",
+            "POST {base}/redirect-external-lowerdashline/302\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\n--SecretLine91\n--b--\n",
+            &["--SecretLine91", "secretline91"],
+        ),
+        (
+            "multipart-tail.http",
+            "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\nfirstline\n--literalsecret91\n--b--\n",
+            &["--literalsecret91"],
         ),
     ];
     for (file, source, needles) in cases {
@@ -17374,6 +17416,14 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
             "<login><password value=\"LiteralXmlValueSecret91\"></password></login>",
             "attribute",
         ),
+        (
+            "<login><password><![CDATA[Literal</password>Secret91]]></password></login>",
+            "fake-cdata-close",
+        ),
+        (
+            "<login><password>Literal<!-- </password> -->Secret91</password></login>",
+            "fake-comment-close",
+        ),
     ];
     for (body, name) in bodies {
         let file = format!("xml-{name}.http");
@@ -17401,7 +17451,7 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
             "{name}: {error}"
         );
     }
-    assert_eq!(source.request_count(), 3);
+    assert_eq!(source.request_count(), 5);
     assert_eq!(target.request_count(), 0);
 }
 
@@ -17573,14 +17623,15 @@ GET http://127.0.0.1:9/?token=a
     let doc = json(&out);
     let blocked = doc["results"][0]["error"].as_str().unwrap_or("");
     assert!(
-        blocked.contains("blocked redirect to `http://abc.attacker.invalid:9999`"),
+        blocked.contains("blocked redirect to `http://"),
         "{blocked}"
     );
+    assert!(blocked.contains("***"), "{blocked}");
+    assert!(!blocked.contains("abc.attacker.invalid"), "{blocked}");
     assert!(
         blocked.contains("because this request carries"),
         "{blocked}"
     );
-    assert!(!blocked.contains("***tt"), "{blocked}");
     let transport = doc["results"][1]["error"].as_str().unwrap_or("");
     assert!(transport.contains("failed"), "{transport}");
     assert!(!transport.contains("f***iled"), "{transport}");
@@ -17641,6 +17692,78 @@ fn oauth_failure_redacts_target_short_literal_credentials_from_blocked_origin() 
         "{}",
         stdout(&out)
     );
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn form_field_sensitive_values_with_delimiters_block_and_redact() {
+    let cases = [
+        (
+            "suffix.http",
+            "# @form-field password=;SecretSuffix91\nPOST {base}/redirect-external-lowersuffix/302\n",
+            "SecretSuffix91",
+            "secretsuffix91",
+            "http://***.attacker.invalid:9999",
+        ),
+        (
+            "def.http",
+            "# @form-field password=abc&def\nPOST {base}/redirect-external-lowerdef/302\n",
+            "def.attacker.invalid",
+            "def.attacker.invalid",
+            "http://***.attacker.invalid:9999",
+        ),
+    ];
+    for (file, source, raw, lower, expected_origin) in cases {
+        let dir = TestDir::new("form-field-delimiter-redaction");
+        let server = TestServer::start();
+        let base = server.base();
+        dir.write(file, &source.replace("{base}", &base));
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{file}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{file}: {doc}");
+        assert!(error.contains(expected_origin), "{file}: {error}");
+        for needle in [raw, lower] {
+            assert!(!error.contains(needle), "{file}: {error}");
+            assert!(!stdout(&out).contains(needle), "{file}: {}", stdout(&out));
+            assert!(!stderr(&out).contains(needle), "{file}: {}", stderr(&out));
+        }
+        assert_eq!(server.request_count(), 1, "{file}");
+    }
+}
+
+#[test]
+fn short_literal_embedded_in_long_host_label_is_redacted() {
+    let dir = TestDir::new("embedded-short-literal-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "embedded.http",
+        &format!("GET {base}/redirect-external-embeddedabc/302\nX-Api-Key: AbC\n"),
+    );
+    let out = suzi(dir.path(), &["run", "embedded.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(
+        error.contains("http://x***.attacker.invalid:9999"),
+        "{error}"
+    );
+    assert!(!error.contains("xabc.attacker.invalid"), "{error}");
     assert_eq!(server.request_count(), 1);
 }
 
