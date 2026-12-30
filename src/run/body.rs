@@ -671,6 +671,7 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: multipart/form-data; boundary=boundary\n\n--boundary\nContent-Disposition: form-data; name=\"password\"\n\nLiteralMultipartSecret91\n--boundary--\n",
             "# @form-field password=;SecretSuffix91\nPOST https://example.test/\n",
             "# @form-field password=abc&def\nPOST https://example.test/\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><credential value=\"LiteralXmlNestedSecret91\"/></password></login>\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[Literal</password>Secret91]]></password></login>\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal<!-- </password> -->Secret91</password></login>\n",
             "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\n--SecretLine91\n--b--\n",
@@ -733,6 +734,49 @@ mod sensitivity_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "malformed multipart scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn malformed_xml_tags_and_entities_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let body = "<password>".repeat(10_000);
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/xml\n\n{body}\n");
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "malformed XML tag scan took {:?}",
+            started.elapsed()
+        );
+
+        let entities = format!("<password>{};</password>", "&".repeat(50_000));
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/xml\n\n{entities}\n");
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "malformed XML entity scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn malformed_json_braces_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let body = "{\"password\": {".repeat(4_000);
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/json\n\n{body}\n");
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "malformed JSON brace scan took {:?}",
             started.elapsed()
         );
     }

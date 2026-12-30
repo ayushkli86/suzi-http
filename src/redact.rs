@@ -1588,8 +1588,24 @@ fn text_has_credential_shape_at(
             }
         }
     }
-    let quoted = collect_sensitive_quoted_pairs(text, known, literals, depth.saturating_sub(1));
-    let unquoted = collect_unquoted_sensitive_pairs(text, known, literals, depth.saturating_sub(1));
+    let braces = BraceIndex::new(text);
+    let mut unclosed = UnclosedScan::default();
+    let quoted = collect_sensitive_quoted_pairs(
+        text,
+        known,
+        literals,
+        depth.saturating_sub(1),
+        &braces,
+        &mut unclosed,
+    );
+    let unquoted = collect_unquoted_sensitive_pairs(
+        text,
+        known,
+        literals,
+        depth.saturating_sub(1),
+        &braces,
+        &mut unclosed,
+    );
     let xml = collect_sensitive_xml_elements(text, known, literals, depth.saturating_sub(1));
     let form_pattern = SENSITIVE_FORM_PAIR
         .captures_iter(text)
@@ -1962,6 +1978,8 @@ fn collect_sensitive_xml_elements(
     let bytes = text.as_bytes();
     let mut index = 0;
     let mut matched = false;
+    let mut missing_closing: BTreeSet<String> = BTreeSet::new();
+    let mut closing_positions: BTreeMap<String, usize> = BTreeMap::new();
     while let Some(relative) = text[index..].find('<') {
         let start = index + relative;
         let mut cursor = start + 1;
@@ -2026,13 +2044,24 @@ fn collect_sensitive_xml_elements(
             index = tag_end + 1;
             continue;
         }
-        let closing_prefix = format!("</{name}");
-        let Some(close_start) = find_xml_closing_tag(text, tag_end + 1, &closing_prefix) else {
+        if missing_closing.contains(name) {
             index = tag_end + 1;
             continue;
-        };
-        let Some(close_end) = text[close_start..].find('>') else {
-            break;
+        }
+        let closing_prefix = format!("</{name}");
+        let close_start = if let Some(position) = closing_positions
+            .get(name)
+            .copied()
+            .filter(|position| *position > tag_end)
+        {
+            position
+        } else if let Some(position) = find_xml_closing_tag(text, tag_end + 1, &closing_prefix) {
+            closing_positions.insert(name.to_string(), position);
+            position
+        } else {
+            missing_closing.insert(name.to_string());
+            index = tag_end + 1;
+            continue;
         };
         let content = &text[tag_end + 1..close_start];
         let (raw_content, comments) = extract_xml_parts(content);
@@ -2059,7 +2088,7 @@ fn collect_sensitive_xml_elements(
         if depth > 0 && !decoded.trim().is_empty() {
             matched |= text_has_credential_shape_at(decoded.trim(), known, literals, depth - 1);
         }
-        index = close_start + close_end + 1;
+        index = tag_end + 1;
     }
     matched
 }
@@ -2069,6 +2098,8 @@ fn collect_sensitive_quoted_pairs(
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
     depth: usize,
+    braces: &BraceIndex,
+    unclosed: &mut UnclosedScan,
 ) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0;
@@ -2110,7 +2141,16 @@ fn collect_sensitive_quoted_pairs(
         }
         if after < bytes.len() && bytes[after] == b':' {
             let sensitive = crate::import::is_sensitive_key(&key);
-            matched |= collect_quoted_value(text, after + 1, sensitive, known, literals, depth);
+            matched |= collect_quoted_value(
+                text,
+                after + 1,
+                sensitive,
+                known,
+                literals,
+                depth,
+                braces,
+                unclosed,
+            );
             index = end + 1;
         } else {
             index += 1;
@@ -2135,14 +2175,17 @@ fn extract_pair_value(value: &str) -> String {
 }
 
 fn decode_xml_entities(text: &str) -> String {
+    const MAX_ENTITY_LEN: usize = 16;
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
-        let Some(end) = after.find(';') else {
-            out.push_str(&rest[pos..]);
-            return out;
+        let end = after.find(';').filter(|&end| end <= MAX_ENTITY_LEN);
+        let Some(end) = end else {
+            out.push('&');
+            rest = after;
+            continue;
         };
         let entity = &after[..end];
         let decoded = match entity {
@@ -2182,6 +2225,7 @@ fn decode_quoted_text(text: &str, index: usize, end: usize, quote: u8) -> String
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_quoted_value(
     text: &str,
     start: usize,
@@ -2189,6 +2233,8 @@ fn collect_quoted_value(
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
     depth: usize,
+    braces: &BraceIndex,
+    unclosed: &mut UnclosedScan,
 ) -> bool {
     let bytes = text.as_bytes();
     let mut index = start;
@@ -2271,8 +2317,8 @@ fn collect_quoted_value(
             matched
         }
         b'{' | b'[' if sensitive => {
-            let Some(end) = matching_brace_end(text, index) else {
-                return scan_sensitive_fragment(&text[index..], known, literals, depth);
+            let Some(end) = braces.matching_end(index) else {
+                return unclosed.scan(text, index, known, literals, depth);
             };
             let nested = &text[index..=end];
             if let Some(matched) =
@@ -2308,6 +2354,8 @@ fn collect_unquoted_sensitive_pairs(
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
     depth: usize,
+    braces: &BraceIndex,
+    unclosed: &mut UnclosedScan,
 ) -> bool {
     let bytes = text.as_bytes();
     let mut matched = false;
@@ -2331,7 +2379,16 @@ fn collect_unquoted_sensitive_pairs(
             }
         }
         if start < end && crate::import::is_sensitive_key(&text[start..end]) {
-            matched |= collect_quoted_value(text, index + 1, true, known, literals, depth);
+            matched |= collect_quoted_value(
+                text,
+                index + 1,
+                true,
+                known,
+                literals,
+                depth,
+                braces,
+                unclosed,
+            );
         }
         index += 1;
     }
@@ -2351,45 +2408,85 @@ fn starts_with_null_token(text: &str, index: usize) -> bool {
     }
 }
 
-fn matching_brace_end(text: &str, index: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let open = *bytes.get(index)?;
-    let close = match open {
-        b'{' => b'}',
-        b'[' => b']',
-        _ => return None,
-    };
-    let mut depth = 1usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut cursor = index + 1;
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        if let Some(current) = quote {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == current {
-                quote = None;
+struct BraceIndex {
+    pairs: Vec<(usize, usize)>,
+}
+
+impl BraceIndex {
+    fn new(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut curly = Vec::new();
+        let mut square = Vec::new();
+        let mut pairs = Vec::new();
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            let byte = bytes[cursor];
+            if let Some(current) = quote {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == current {
+                    quote = None;
+                }
+                cursor += 1;
+                continue;
+            }
+            match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'{' => curly.push(cursor),
+                b'}' => {
+                    if let Some(open) = curly.pop() {
+                        pairs.push((open, cursor));
+                    }
+                }
+                b'[' => square.push(cursor),
+                b']' => {
+                    if let Some(open) = square.pop() {
+                        pairs.push((open, cursor));
+                    }
+                }
+                _ => {}
             }
             cursor += 1;
-            continue;
         }
-        match byte {
-            b'"' | b'\'' => quote = Some(byte),
-            byte if byte == open => depth += 1,
-            byte if byte == close => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(cursor);
-                }
-            }
-            _ => {}
-        }
-        cursor += 1;
+        pairs.sort_unstable_by_key(|&(open, _)| open);
+        Self { pairs }
     }
-    None
+
+    fn matching_end(&self, index: usize) -> Option<usize> {
+        self.pairs
+            .binary_search_by_key(&index, |&(open, _)| open)
+            .ok()
+            .map(|position| self.pairs[position].1)
+    }
+}
+
+#[derive(Default)]
+struct UnclosedScan {
+    scanned_from: Option<usize>,
+    matched: bool,
+}
+
+impl UnclosedScan {
+    fn scan(
+        &mut self,
+        text: &str,
+        index: usize,
+        known: &mut BTreeSet<String>,
+        literals: &mut BTreeSet<String>,
+        depth: usize,
+    ) -> bool {
+        if self.scanned_from.is_some_and(|from| from <= index) {
+            return self.matched;
+        }
+        let matched = scan_sensitive_fragment(&text[index..], known, literals, depth);
+        self.scanned_from = Some(index);
+        self.matched = matched;
+        matched
+    }
 }
 
 fn scan_sensitive_fragment(

@@ -122,15 +122,16 @@ pub(super) fn redact_blocked_origin(
     known_values: &BTreeSet<String>,
     literals: &BTreeSet<String>,
 ) -> String {
-    let mut result = redact_known_case_insensitive(text, known_values);
-    let mut needles: Vec<String> = literals
+    let mut needles: Vec<String> = known_values
         .iter()
+        .chain(literals.iter())
         .filter(|value| !value.is_empty() && !value.chars().all(|ch| ch == '*'))
         .map(|value| value.to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .collect();
     needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
+    let mut result = text.to_string();
     for needle in &needles {
         result = replace_case_insensitive(&result, needle);
     }

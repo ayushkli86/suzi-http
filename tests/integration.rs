@@ -640,6 +640,15 @@ fn route(req: &Recorded) -> Response {
             json_response(200, r#"{"token":"LowerCase-Body-Secret-91aF"}"#)
         }
         "/capture-short" => json_response(200, r#"{"id":"To"}"#),
+        "/capture-abcd" => json_response(200, r#"{"id":"AbCd"}"#),
+        "/go/AbCd" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://xabcd.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/collect" => json_response(200, "redirect reached"),
         "/oauth/token/denied" => json_response(
             400,
@@ -17424,6 +17433,10 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
             "<login><password>Literal<!-- </password> -->Secret91</password></login>",
             "fake-comment-close",
         ),
+        (
+            "<login><password><credential value=\"LiteralXmlNestedSecret91\"/></password></login>",
+            "nested-attribute",
+        ),
     ];
     for (body, name) in bodies {
         let file = format!("xml-{name}.http");
@@ -17451,7 +17464,7 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
             "{name}: {error}"
         );
     }
-    assert_eq!(source.request_count(), 5);
+    assert_eq!(source.request_count(), 6);
     assert_eq!(target.request_count(), 0);
 }
 
@@ -17494,6 +17507,47 @@ LiteralMultipartSecret91
     );
     assert_eq!(source.request_count(), 1);
     assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn short_capture_embedded_in_blocked_redirect_origin_is_redacted() {
+    let dir = TestDir::new("capture-short-origin-redaction");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "capture.http",
+        &format!(
+            "\
+# @name capture
+# @capture id = jsonpath $.id
+GET {base}/capture-abcd
+
+###
+GET {base}/go/{{{{id}}}}
+"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "capture.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let results = doc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{doc}");
+    assert_eq!(results[0]["status"], 200, "{doc}");
+    let error = results[1]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(
+        error.contains("http://x***.attacker.invalid:9999"),
+        "{error}"
+    );
+    assert!(!error.contains("xabcd"), "{error}");
+    assert!(!error.contains("AbCd"), "{error}");
+    assert_eq!(server.request_count(), 2);
 }
 
 #[test]
