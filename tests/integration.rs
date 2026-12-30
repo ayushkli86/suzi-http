@@ -17465,6 +17465,14 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
             "unclosed-element",
         ),
         (
+            "<login><password><![CDATA[LiteralXmlUnclosedCdata91",
+            "unclosed-cdata",
+        ),
+        (
+            "<login><password><!-- LiteralXmlUnclosedComment91",
+            "unclosed-comment",
+        ),
+        (
             "<login><password value=\"LiteralXmlUnclosedAttr91\"",
             "unclosed-attribute",
         ),
@@ -17499,7 +17507,7 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
             "{name}: {error}"
         );
     }
-    assert_eq!(source.request_count(), 9);
+    assert_eq!(source.request_count(), 11);
     assert_eq!(target.request_count(), 0);
 }
 
@@ -17552,20 +17560,28 @@ fn malformed_multipart_credentials_block_cross_origin_307_redirect() {
         (
             "no-boundary.http",
             "Content-Type: multipart/form-data",
+            "Content-Disposition: form-data; name=\"password\"\n\nLiteralMultipartNoBoundary91",
             "LiteralMultipartNoBoundary91",
         ),
         (
             "no-markers.http",
             "Content-Type: multipart/form-data; boundary=b",
+            "Content-Disposition: form-data; name=\"password\"\n\nLiteralMultipartNoMarkers91",
             "LiteralMultipartNoMarkers91",
         ),
+        (
+            "no-blank.http",
+            "Content-Type: multipart/form-data; boundary=b",
+            "--b\nContent-Disposition: form-data; name=\"password\"\nLiteralMultipartNoBlank91\n--b--",
+            "LiteralMultipartNoBlank91",
+        ),
     ];
-    for (file, content_type, secret) in cases {
+    for (file, content_type, body, secret) in cases {
         let dir = TestDir::new("malformed-multipart-redirect");
         dir.write(
             file,
             &format!(
-                "POST {}/redirect-to-port-307?port={}\n{content_type}\n\nContent-Disposition: form-data; name=\"password\"\n\n{secret}\n",
+                "POST {}/redirect-to-port-307?port={}\n{content_type}\n\n{body}\n",
                 source.base(),
                 target.addr.port()
             ),
@@ -17588,7 +17604,7 @@ fn malformed_multipart_credentials_block_cross_origin_307_redirect() {
         assert!(!stdout(&out).contains(secret), "{file}: {}", stdout(&out));
         assert!(!stderr(&out).contains(secret), "{file}: {}", stderr(&out));
     }
-    assert_eq!(source.request_count(), 2);
+    assert_eq!(source.request_count(), 3);
     assert_eq!(target.request_count(), 0);
 }
 

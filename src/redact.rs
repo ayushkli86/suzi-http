@@ -1703,6 +1703,27 @@ fn collect_multipart_field_values(
     matched
 }
 
+fn is_mime_header_line(line: &str) -> bool {
+    let line = line.trim_start();
+    let Some((name, _)) = line.split_once(':') else {
+        return false;
+    };
+    let name = name.trim();
+    [
+        "content-type",
+        "content-transfer-encoding",
+        "content-id",
+        "content-location",
+        "content-description",
+        "content-language",
+        "content-md5",
+        "content-disposition",
+        "mime-version",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+}
+
 fn collect_content_disposition_fields(
     text: &str,
     boundary: Option<&str>,
@@ -1745,6 +1766,11 @@ fn collect_content_disposition_fields(
                 value_start = Some(offset);
             } else if let Some(sensitive) = content_disposition_sensitivity(line) {
                 pending_sensitive = sensitive;
+            } else if is_mime_header_line(line) {
+                // Keep waiting for the blank line between MIME headers and content.
+            } else {
+                pending_sensitive = false;
+                value_start = Some(line_start);
             }
             continue;
         }
@@ -2064,24 +2090,27 @@ fn extract_xml_parts(content: &str) -> (String, Vec<String>) {
     let mut index = 0;
     while index < content.len() {
         let rest = &content[index..];
-        if rest.starts_with("<!--") {
-            if let Some(end) = rest.find("-->") {
-                comments.push(rest["<!--".len()..end].to_string());
-                index += end + 3;
+        if let Some(after) = rest.strip_prefix("<!--") {
+            if let Some(end) = after.find("-->") {
+                comments.push(after[..end].to_string());
+                index += "<!--".len() + end + 3;
             } else {
+                out.push_str(after);
                 break;
             }
-        } else if rest.starts_with("<![CDATA[") {
-            if let Some(end) = rest.find("]]>") {
-                out.push_str(&rest["<![CDATA[".len()..end]);
-                index += end + 3;
+        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            if let Some(end) = after.find("]]>") {
+                out.push_str(&after[..end]);
+                index += "<![CDATA[".len() + end + 3;
             } else {
+                out.push_str(after);
                 break;
             }
         } else if rest.starts_with('<') {
             if let Some(end) = rest.find('>') {
                 index += end + 1;
             } else {
+                out.push_str(rest);
                 break;
             }
         } else {
