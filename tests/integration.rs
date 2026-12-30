@@ -16595,7 +16595,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 21] = [
+    let cases: [(&str, &str, &[&str]); 24] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16709,6 +16709,21 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "xml-attr-spaces.http",
             "POST {base}/redirect-external-lowerxmlattr3/302\nContent-Type: application/xml\n\n<request id=\"1\" session_id = \"LiteralSessionSecret91\">\n",
             &["LiteralSessionSecret91", "literalsessionsecret91"],
+        ),
+        (
+            "xml-mixed-comment.http",
+            "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: application/xml\n\n<login><password><!-- keep -->LiteralSecret91</password></login>\n",
+            &["LiteralSecret91", "literalsecret91"],
+        ),
+        (
+            "xml-split-cdata.http",
+            "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: application/xml\n\n<login><password><![CDATA[Literal]]><![CDATA[Secret91]]></password></login>\n",
+            &["LiteralSecret91", "literalsecret91"],
+        ),
+        (
+            "xml-inline-comment.http",
+            "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: application/xml\n\n<login><password>Literal<!-- keep -->Secret91</password></login>\n",
+            &["LiteralSecret91", "literalsecret91"],
         ),
     ];
     for (file, source, needles) in cases {

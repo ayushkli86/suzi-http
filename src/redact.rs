@@ -1591,12 +1591,24 @@ fn collect_multipart_field_values(
         let Some(content_start) = content_start else {
             continue;
         };
-        let content_end = text[content_start..]
+        let boundary = text[content_start..]
             .find("\r\n--")
-            .or_else(|| text[content_start..].find("\n--"))
             .map(|relative| content_start + relative)
-            .unwrap_or(text.len());
-        let value = text[content_start..content_end].trim();
+            .or_else(|| {
+                text[content_start..]
+                    .find("\n--")
+                    .map(|relative| content_start + relative)
+            });
+        let (value, has_boundary) = match boundary {
+            Some(content_end) => (text[content_start..content_end].trim(), true),
+            None => {
+                let line_end = text[content_start..]
+                    .find('\n')
+                    .map(|relative| content_start + relative)
+                    .unwrap_or(text.len());
+                (text[content_start..line_end].trim(), false)
+            }
+        };
         if !value.is_empty() {
             matched = true;
             insert_credential(value, known);
@@ -1604,6 +1616,9 @@ fn collect_multipart_field_values(
             if depth > 0 {
                 matched |= text_has_credential_shape_at(value, known, literals, depth - 1);
             }
+        }
+        if !has_boundary {
+            continue;
         }
     }
     matched
@@ -1762,20 +1777,26 @@ fn collect_xml_attribute_values(
             break;
         }
         let name_start = index;
-        while index < bytes.len()
-            && (bytes[index].is_ascii_alphanumeric()
-                || matches!(bytes[index], b'_' | b'-' | b':' | b'.'))
-        {
-            index += 1;
+        while index < bytes.len() {
+            let ch = text[index..].chars().next().unwrap();
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.') {
+                index += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         let name = &text[name_start..index];
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;
         }
-        if name.is_empty() || index >= bytes.len() || bytes[index] != b'=' {
-            if index == name_start {
-                index += 1;
-            }
+        if name.is_empty() {
+            let ch = text[index..].chars().next().unwrap();
+            index += ch.len_utf8();
+            continue;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' {
+            let ch = text[index..].chars().next().unwrap_or('\0');
+            index += if ch == '\0' { 1 } else { ch.len_utf8() };
             continue;
         }
         index += 1;
@@ -1835,21 +1856,39 @@ fn register_xml_value(
     matched
 }
 
-fn unwrap_xml_content(content: &str) -> &str {
-    let trimmed = content.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("<![CDATA[")
-        .and_then(|rest| rest.strip_suffix("]]>"))
-    {
-        return inner;
+fn extract_xml_parts(content: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(content.len());
+    let mut comments = Vec::new();
+    let mut index = 0;
+    while index < content.len() {
+        let rest = &content[index..];
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                comments.push(rest["<!--".len()..end].to_string());
+                index += end + 3;
+            } else {
+                break;
+            }
+        } else if rest.starts_with("<![CDATA[") {
+            if let Some(end) = rest.find("]]>") {
+                out.push_str(&rest["<![CDATA[".len()..end]);
+                index += end + 3;
+            } else {
+                break;
+            }
+        } else if rest.starts_with('<') {
+            if let Some(end) = rest.find('>') {
+                index += end + 1;
+            } else {
+                break;
+            }
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            index += end;
+        }
     }
-    if let Some(inner) = trimmed
-        .strip_prefix("<!--")
-        .and_then(|rest| rest.strip_suffix("-->"))
-    {
-        return inner.trim();
-    }
-    trimmed
+    (out, comments)
 }
 
 fn collect_sensitive_xml_elements(
@@ -1935,8 +1974,8 @@ fn collect_sensitive_xml_elements(
             break;
         };
         let content = &text[tag_end + 1..close_start];
-        let raw_content = unwrap_xml_content(content);
-        let decoded = decode_xml_entities(raw_content);
+        let (raw_content, comments) = extract_xml_parts(content);
+        let decoded = decode_xml_entities(&raw_content);
         for value in [raw_content.trim(), decoded.trim()] {
             if value.is_empty() {
                 continue;
@@ -1944,6 +1983,17 @@ fn collect_sensitive_xml_elements(
             matched = true;
             insert_credential(value, known);
             record_literal(value, literals);
+        }
+        for comment in comments {
+            let decoded_comment = decode_xml_entities(&comment);
+            for value in [comment.trim(), decoded_comment.trim()] {
+                if value.is_empty() {
+                    continue;
+                }
+                matched = true;
+                insert_credential(value, known);
+                record_literal(value, literals);
+            }
         }
         if depth > 0 && !decoded.trim().is_empty() {
             matched |= text_has_credential_shape_at(decoded.trim(), known, literals, depth - 1);

@@ -656,6 +656,9 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: application/xml\n\n<login password=\"LiteralXmlAttr91\">\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[LiteralCdata91]]></password></login>\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><!-- LiteralCommentSecret91 --></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><!-- keep -->LiteralSecret91</password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[Literal]]><![CDATA[Secret91]]></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal<!-- keep -->Secret91</password></login>\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal&#88;mlEntity91</password></login>\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login password=\"Literal&#88;mlEntity91\">\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<request id=\"1\" password=\"LiteralPasswordSecret91\">\n",
@@ -686,9 +689,42 @@ mod sensitivity_tests {
             "GET https://example.test/\nX-Trace: ordinary-value\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"name\":\"ordinary value\"}\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nordinary text\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<request é=\"1\">\n",
         ] {
             assert!(!resolve(source, &captures, &store), "{source}");
         }
+    }
+
+    #[test]
+    fn non_ascii_xml_attribute_does_not_panic() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        for source in [
+            "POST https://example.test/\nContent-Type: application/xml\n\n<request é=\"1\">\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\n<a é=\"1\"> plain text\n",
+        ] {
+            assert!(!resolve(source, &captures, &store), "{source}");
+        }
+    }
+
+    #[test]
+    fn malformed_multipart_headers_scan_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let mut body = String::new();
+        for _ in 0..200 {
+            body.push_str("Content-Disposition: form-data; name=\"password\"\n\nx\n");
+        }
+        let source = format!(
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n{body}"
+        );
+        let started = std::time::Instant::now();
+        assert!(resolve(&source, &captures, &store));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "malformed multipart scan took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
