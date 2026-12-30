@@ -512,6 +512,14 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerxmlnestedtrailing/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalafter91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-external-lowerxmlattr2/302" => Response {
             status: 302,
             headers: vec![(
@@ -16636,7 +16644,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 26] = [
+    let cases: [(&str, &str, &[&str]); 29] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16775,6 +16783,21 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "multipart-tail.http",
             "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\nfirstline\n--literalsecret91\n--b--\n",
             &["--literalsecret91"],
+        ),
+        (
+            "xml-nested-trailing.http",
+            "POST {base}/redirect-external-lowerxmlnestedtrailing/302\nContent-Type: application/xml\n\n<login><password><password></password>LiteralAfter91</password></login>\n",
+            &["LiteralAfter91", "literalafter91"],
+        ),
+        (
+            "multipart-no-boundary.http",
+            "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: multipart/form-data\n\nContent-Disposition: form-data; name=\"password\"\n\nLiteralSecret91\n",
+            &["LiteralSecret91", "literalsecret91"],
+        ),
+        (
+            "multipart-no-markers.http",
+            "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: multipart/form-data; boundary=b\n\nContent-Disposition: form-data; name=\"password\"\n\nLiteralSecret91\n",
+            &["LiteralSecret91", "literalsecret91"],
         ),
     ];
     for (file, source, needles) in cases {
@@ -17437,6 +17460,18 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
             "<login><password><credential value=\"LiteralXmlNestedSecret91\"/></password></login>",
             "nested-attribute",
         ),
+        (
+            "<login><password>LiteralXmlUnclosedElement91",
+            "unclosed-element",
+        ),
+        (
+            "<login><password value=\"LiteralXmlUnclosedAttr91\"",
+            "unclosed-attribute",
+        ),
+        (
+            "<login><password><password></password>LiteralAfter91</password></login>",
+            "nested-same-name",
+        ),
     ];
     for (body, name) in bodies {
         let file = format!("xml-{name}.http");
@@ -17464,7 +17499,7 @@ fn xml_sensitive_element_blocks_cross_origin_redirect() {
             "{name}: {error}"
         );
     }
-    assert_eq!(source.request_count(), 6);
+    assert_eq!(source.request_count(), 9);
     assert_eq!(target.request_count(), 0);
 }
 
@@ -17506,6 +17541,156 @@ LiteralMultipartSecret91
         "{error}"
     );
     assert_eq!(source.request_count(), 1);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn malformed_multipart_credentials_block_cross_origin_307_redirect() {
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let cases = [
+        (
+            "no-boundary.http",
+            "Content-Type: multipart/form-data",
+            "LiteralMultipartNoBoundary91",
+        ),
+        (
+            "no-markers.http",
+            "Content-Type: multipart/form-data; boundary=b",
+            "LiteralMultipartNoMarkers91",
+        ),
+    ];
+    for (file, content_type, secret) in cases {
+        let dir = TestDir::new("malformed-multipart-redirect");
+        dir.write(
+            file,
+            &format!(
+                "POST {}/redirect-to-port-307?port={}\n{content_type}\n\nContent-Disposition: form-data; name=\"password\"\n\n{secret}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{file}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{file}: {error}");
+        assert!(
+            error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+            "{file}: {error}"
+        );
+        assert!(!stdout(&out).contains(secret), "{file}: {}", stdout(&out));
+        assert!(!stderr(&out).contains(secret), "{file}: {}", stderr(&out));
+    }
+    assert_eq!(source.request_count(), 2);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn short_url_password_body_blocks_cross_origin_307_redirect() {
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let cases = [
+        (
+            "plain.http",
+            "Content-Type: text/plain",
+            "callback https://user:AbC@example.test/x",
+        ),
+        (
+            "json.http",
+            "Content-Type: application/json",
+            "{\"callback\":\"https://user:AbC@example.test/x\"}",
+        ),
+    ];
+    for (file, content_type, body) in cases {
+        let dir = TestDir::new("url-password-redirect");
+        dir.write(
+            file,
+            &format!(
+                "POST {}/redirect-to-port-307?port={}\n{content_type}\n\n{body}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{file}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{file}: {error}");
+        assert!(
+            error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+            "{file}: {error}"
+        );
+        assert!(!stdout(&out).contains("AbC"), "{file}: {}", stdout(&out));
+        assert!(!stderr(&out).contains("AbC"), "{file}: {}", stderr(&out));
+    }
+    assert_eq!(source.request_count(), 2);
+    assert_eq!(target.request_count(), 0);
+}
+
+#[test]
+fn apostrophe_prefix_numeric_array_blocks_cross_origin_307_redirect() {
+    let source = TestServer::start();
+    let target = TestServer::start();
+    let cases = [
+        (
+            "array.http",
+            "Here's the payload: {\"password\": [987654321]}",
+        ),
+        (
+            "nested.http",
+            "Here's the payload: {\"password\": {\"codes\": [987654321]}}",
+        ),
+    ];
+    for (file, body) in cases {
+        let dir = TestDir::new("apostrophe-array-redirect");
+        dir.write(
+            file,
+            &format!(
+                "POST {}/redirect-to-port-307?port={}\nContent-Type: text/plain\n\n{body}\n",
+                source.base(),
+                target.addr.port()
+            ),
+        );
+        let out = suzi(dir.path(), &["run", file, "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{file}: stdout: {}, stderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let doc = json(&out);
+        let error = doc["results"][0]["error"].as_str().unwrap_or("");
+        assert!(error.contains("blocked redirect"), "{file}: {error}");
+        assert!(
+            error.contains(&format!("127.0.0.1:{}", target.addr.port())),
+            "{file}: {error}"
+        );
+        assert!(
+            !stdout(&out).contains("987654321"),
+            "{file}: {}",
+            stdout(&out)
+        );
+        assert!(
+            !stderr(&out).contains("987654321"),
+            "{file}: {}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(source.request_count(), 2);
     assert_eq!(target.request_count(), 0);
 }
 

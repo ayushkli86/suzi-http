@@ -1363,9 +1363,11 @@ fn collect_request_credentials_into(
         return matched;
     };
     matched |= text_has_credential_shape(body, known, literals);
-    if let Some(boundary) = multipart_boundary(headers) {
-        matched |= collect_multipart_field_values(body, &boundary, known, literals);
+    let boundary = multipart_boundary(headers);
+    if let Some(boundary) = boundary.as_deref() {
+        matched |= collect_multipart_field_values(body, boundary, known, literals);
     }
+    matched |= collect_content_disposition_fields(body, boundary.as_deref(), known, literals);
     matched
 }
 
@@ -1551,6 +1553,7 @@ fn text_has_credential_shape_at(
     depth: usize,
 ) -> bool {
     let mut matched = scan_existing_body_patterns(text, known);
+    matched |= collect_body_url_password_literals(text, known, literals);
     if let Some(json_matched) = scan_request_json(text, known, literals, depth, false) {
         return matched || json_matched;
     }
@@ -1613,13 +1616,65 @@ fn text_has_credential_shape_at(
     matched || quoted || unquoted || xml || form_pattern
 }
 
+fn content_disposition_field_name(line: &str) -> Option<String> {
+    const HEADER: &str = "content-disposition:";
+    let line = line.trim();
+    let prefix = line.get(..HEADER.len())?;
+    if !prefix.eq_ignore_ascii_case(HEADER) {
+        return None;
+    }
+    let args = line.get(HEADER.len()..)?;
+    args.split(';').find_map(|segment| {
+        let (key, value) = segment.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("name").then(|| {
+            value
+                .trim()
+                .trim_matches(|ch| ch == '"' || ch == '\'')
+                .to_string()
+        })
+    })
+}
+
+fn content_disposition_sensitivity(line: &str) -> Option<bool> {
+    content_disposition_field_name(line).map(|name| crate::import::is_sensitive_key(&name))
+}
+
+fn register_multipart_value(
+    value: &str,
+    known: &mut BTreeSet<String>,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    let value = value.trim_end_matches(['\r', '\n']).trim();
+    if value.is_empty() {
+        return false;
+    }
+    let mut matched = true;
+    insert_credential(value, known);
+    record_literal(value, literals);
+    if value.len() <= 4096 {
+        for line in value.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                let _ = insert_generic_secret(line, known);
+                record_literal(line, literals);
+            }
+            let stripped = line.trim_start_matches('-').trim();
+            if !stripped.is_empty() && stripped != line {
+                let _ = insert_generic_secret(stripped, known);
+                record_literal(stripped, literals);
+            }
+        }
+    }
+    matched |= text_has_credential_shape_at(value, known, literals, value.len().max(1));
+    matched
+}
+
 fn collect_multipart_field_values(
     text: &str,
     boundary: &str,
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
 ) -> bool {
-    const HEADER: &str = "content-disposition:";
     let delimiter = format!("--{boundary}");
     let mut matched = false;
     for chunk in text.split(&delimiter).skip(1) {
@@ -1634,51 +1689,71 @@ fn collect_multipart_field_values(
         } else {
             continue;
         };
-        let field_name = header_block.lines().find_map(|line| {
-            let line = line.trim_end_matches('\r');
-            let prefix = line.get(..HEADER.len())?;
-            if !prefix.eq_ignore_ascii_case(HEADER) {
-                return None;
-            }
-            let args = line.get(HEADER.len()..)?;
-            args.split(';').find_map(|segment| {
-                let (key, value) = segment.split_once('=')?;
-                key.trim().eq_ignore_ascii_case("name").then(|| {
-                    value
-                        .trim()
-                        .trim_matches(|ch| ch == '"' || ch == '\'')
-                        .to_string()
-                })
-            })
-        });
-        let Some(name) = field_name else {
+        let Some(name) = header_block
+            .lines()
+            .find_map(content_disposition_field_name)
+        else {
             continue;
         };
         if !crate::import::is_sensitive_key(&name) {
             continue;
         }
-        let value = chunk[content_start..].trim_end_matches(['\r', '\n']).trim();
-        if value.is_empty() {
-            continue;
-        }
-        matched = true;
-        insert_credential(value, known);
-        record_literal(value, literals);
-        if value.len() <= 4096 {
-            for line in value.lines() {
-                let line = line.trim();
-                if !line.is_empty() {
-                    let _ = insert_generic_secret(line, known);
-                    record_literal(line, literals);
+        matched |= register_multipart_value(&chunk[content_start..], known, literals);
+    }
+    matched
+}
+
+fn collect_content_disposition_fields(
+    text: &str,
+    boundary: Option<&str>,
+    known: &mut BTreeSet<String>,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    let delimiter = boundary.map(|boundary| format!("--{boundary}"));
+    let closing_delimiter = delimiter.as_ref().map(|delimiter| format!("{delimiter}--"));
+    let mut matched = false;
+    let mut offset = 0usize;
+    let mut pending_sensitive = false;
+    let mut value_start: Option<usize> = None;
+    for chunk in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += chunk.len();
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        if let (Some(delimiter), Some(closing_delimiter)) =
+            (delimiter.as_deref(), closing_delimiter.as_deref())
+        {
+            let trimmed = line.trim();
+            if trimmed == delimiter || trimmed == closing_delimiter {
+                if let Some(start) = value_start.take() {
+                    matched |= register_multipart_value(&text[start..line_start], known, literals);
                 }
-                let stripped = line.trim_start_matches('-').trim();
-                if !stripped.is_empty() && stripped != line {
-                    let _ = insert_generic_secret(stripped, known);
-                    record_literal(stripped, literals);
-                }
+                pending_sensitive = false;
+                continue;
             }
         }
-        matched |= text_has_credential_shape_at(value, known, literals, value.len().max(1));
+        if value_start.is_some() {
+            if content_disposition_sensitivity(line).is_some() {
+                let start = value_start.take().unwrap();
+                matched |= register_multipart_value(&text[start..line_start], known, literals);
+            } else {
+                continue;
+            }
+        }
+        if pending_sensitive {
+            if line.trim().is_empty() {
+                pending_sensitive = false;
+                value_start = Some(offset);
+            } else if let Some(sensitive) = content_disposition_sensitivity(line) {
+                pending_sensitive = sensitive;
+            }
+            continue;
+        }
+        if let Some(sensitive) = content_disposition_sensitivity(line) {
+            pending_sensitive = sensitive;
+        }
+    }
+    if let Some(start) = value_start {
+        matched |= register_multipart_value(&text[start..], known, literals);
     }
     matched
 }
@@ -1915,7 +1990,31 @@ fn register_xml_value(
     matched
 }
 
-fn find_xml_closing_tag(text: &str, start: usize, closing_prefix: &str) -> Option<usize> {
+fn find_xml_tag_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut index = start;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(current) = quote {
+            if byte == current {
+                quote = None;
+            }
+        } else {
+            match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'>' => return Some(index),
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn find_xml_closing_tag(text: &str, start: usize, name: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
     let mut index = start;
     while index < text.len() {
         let rest = &text[index..];
@@ -1923,10 +2022,35 @@ fn find_xml_closing_tag(text: &str, start: usize, closing_prefix: &str) -> Optio
             index += rest.find("-->")? + 3;
         } else if rest.starts_with("<![CDATA[") {
             index += rest.find("]]>")? + 3;
-        } else if rest.starts_with(closing_prefix) {
-            return Some(index);
+        } else if let Some(after_slash) = rest.strip_prefix("</") {
+            let boundary_ok = after_slash.strip_prefix(name).is_some_and(|tail| {
+                tail.is_empty()
+                    || tail.starts_with(|ch: char| ch.is_ascii_whitespace() || ch == '>')
+            });
+            let tag_end = find_xml_tag_end(text, index + 1)?;
+            if boundary_ok {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            index = tag_end + 1;
+        } else if rest.starts_with("<!") || rest.starts_with("<?") {
+            index = find_xml_tag_end(text, index + 1)? + 1;
         } else if rest.starts_with('<') {
-            index += rest.find('>')? + 1;
+            let mut cursor = index + 1;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric()
+                    || matches!(bytes[cursor], b'_' | b'-' | b':' | b'.'))
+            {
+                cursor += 1;
+            }
+            let tag_name = &text[index + 1..cursor];
+            let tag_end = find_xml_tag_end(text, cursor)?;
+            if tag_name == name && !(tag_end > 0 && bytes[tag_end - 1] == b'/') {
+                depth += 1;
+            }
+            index = tag_end + 1;
         } else {
             index += rest.find('<')?;
         }
@@ -1978,10 +2102,12 @@ fn collect_sensitive_xml_elements(
     let bytes = text.as_bytes();
     let mut index = 0;
     let mut matched = false;
-    let mut missing_closing: BTreeSet<String> = BTreeSet::new();
-    let mut closing_positions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut active_sensitive_end: Option<usize> = None;
     while let Some(relative) = text[index..].find('<') {
         let start = index + relative;
+        if active_sensitive_end.is_some_and(|end| start >= end) {
+            active_sensitive_end = None;
+        }
         let mut cursor = start + 1;
         if cursor >= bytes.len() {
             break;
@@ -2003,28 +2129,19 @@ fn collect_sensitive_xml_elements(
         }
         let name = &text[name_start..cursor];
         let local = name.rsplit(':').next().unwrap_or(name);
-        let mut quote: Option<u8> = None;
-        let mut tag_end = cursor;
-        while tag_end < bytes.len() {
-            let byte = bytes[tag_end];
-            if let Some(current) = quote {
-                if byte == current {
-                    quote = None;
-                }
-                tag_end += 1;
-                continue;
-            }
-            match byte {
-                b'"' | b'\'' => quote = Some(byte),
-                b'>' => break,
-                _ => {}
-            }
-            tag_end += 1;
-        }
-        if tag_end >= bytes.len() {
-            break;
-        }
         let tag_sensitive = crate::import::is_sensitive_key(local);
+        let Some(tag_end) = find_xml_tag_end(text, cursor) else {
+            if cursor < text.len() {
+                matched |= collect_xml_attribute_values(
+                    &text[cursor..],
+                    tag_sensitive,
+                    known,
+                    literals,
+                    depth,
+                );
+            }
+            break;
+        };
         let self_closing = tag_end > 0 && bytes[tag_end - 1] == b'/';
         let attributes_end = if self_closing { tag_end - 1 } else { tag_end };
         if cursor < attributes_end {
@@ -2036,34 +2153,16 @@ fn collect_sensitive_xml_elements(
                 depth,
             );
         }
-        if !tag_sensitive {
+        if !tag_sensitive || self_closing {
             index = tag_end + 1;
             continue;
         }
-        if self_closing {
+        if active_sensitive_end.is_some() {
             index = tag_end + 1;
             continue;
         }
-        if missing_closing.contains(name) {
-            index = tag_end + 1;
-            continue;
-        }
-        let closing_prefix = format!("</{name}");
-        let close_start = if let Some(position) = closing_positions
-            .get(name)
-            .copied()
-            .filter(|position| *position > tag_end)
-        {
-            position
-        } else if let Some(position) = find_xml_closing_tag(text, tag_end + 1, &closing_prefix) {
-            closing_positions.insert(name.to_string(), position);
-            position
-        } else {
-            missing_closing.insert(name.to_string());
-            index = tag_end + 1;
-            continue;
-        };
-        let content = &text[tag_end + 1..close_start];
+        let content_end = find_xml_closing_tag(text, tag_end + 1, name).unwrap_or(text.len());
+        let content = &text[tag_end + 1..content_end];
         let (raw_content, comments) = extract_xml_parts(content);
         let decoded = decode_xml_entities(&raw_content);
         for value in [raw_content.trim(), decoded.trim()] {
@@ -2088,6 +2187,7 @@ fn collect_sensitive_xml_elements(
         if depth > 0 && !decoded.trim().is_empty() {
             matched |= text_has_credential_shape_at(decoded.trim(), known, literals, depth - 1);
         }
+        active_sensitive_end = Some(content_end);
         index = tag_end + 1;
     }
     matched
@@ -2259,7 +2359,7 @@ fn collect_quoted_value(
             end += 1;
         }
         if !closed {
-            return scan_sensitive_fragment(&text[index..], known, literals, depth);
+            return scan_sensitive_fragment(&text[index..], known, literals, depth, sensitive);
         }
         let value = &text[index + 3..end];
         let mut matched = false;
@@ -2288,7 +2388,13 @@ fn collect_quoted_value(
             if end >= bytes.len() {
                 let raw = &text[index + 1..];
                 if sensitive {
-                    return scan_sensitive_fragment(&text[index..], known, literals, depth);
+                    return scan_sensitive_fragment(
+                        &text[index..],
+                        known,
+                        literals,
+                        depth,
+                        sensitive,
+                    );
                 }
                 let unescaped = raw
                     .replace("\\\"", "\"")
@@ -2318,7 +2424,7 @@ fn collect_quoted_value(
         }
         b'{' | b'[' if sensitive => {
             let Some(end) = braces.matching_end(index) else {
-                return unclosed.scan(text, index, known, literals, depth);
+                return unclosed.scan(text, index, known, literals, depth, sensitive);
             };
             let nested = &text[index..=end];
             if let Some(matched) =
@@ -2326,7 +2432,7 @@ fn collect_quoted_value(
             {
                 return matched;
             }
-            scan_sensitive_fragment(nested, known, literals, depth)
+            scan_sensitive_fragment(nested, known, literals, depth, sensitive)
         }
         b',' | b'}' | b']' | b'{' | b'[' => false,
         b'n' if starts_with_null_token(text, index) => false,
@@ -2435,7 +2541,7 @@ impl BraceIndex {
                 continue;
             }
             match byte {
-                b'"' | b'\'' => quote = Some(byte),
+                b'"' | b'\'' if !curly.is_empty() || !square.is_empty() => quote = Some(byte),
                 b'{' => curly.push(cursor),
                 b'}' => {
                     if let Some(open) = curly.pop() {
@@ -2467,6 +2573,7 @@ impl BraceIndex {
 #[derive(Default)]
 struct UnclosedScan {
     scanned_from: Option<usize>,
+    sensitive: bool,
     matched: bool,
 }
 
@@ -2478,12 +2585,17 @@ impl UnclosedScan {
         known: &mut BTreeSet<String>,
         literals: &mut BTreeSet<String>,
         depth: usize,
+        sensitive: bool,
     ) -> bool {
-        if self.scanned_from.is_some_and(|from| from <= index) {
+        if self
+            .scanned_from
+            .is_some_and(|from| from <= index && (self.sensitive || !sensitive))
+        {
             return self.matched;
         }
-        let matched = scan_sensitive_fragment(&text[index..], known, literals, depth);
+        let matched = scan_sensitive_fragment(&text[index..], known, literals, depth, sensitive);
         self.scanned_from = Some(index);
+        self.sensitive = sensitive;
         self.matched = matched;
         matched
     }
@@ -2494,6 +2606,7 @@ fn scan_sensitive_fragment(
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
     depth: usize,
+    sensitive: bool,
 ) -> bool {
     let bytes = text.as_bytes();
     let mut matched = false;
@@ -2561,6 +2674,23 @@ fn scan_sensitive_fragment(
                 } else {
                     index += 1;
                 }
+            }
+            byte if sensitive && (byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+')) => {
+                let end = text[index..]
+                    .char_indices()
+                    .find(|(_, ch)| {
+                        ch.is_whitespace()
+                            || matches!(ch, '"' | '\'' | ':' | '{' | '}' | '[' | ']' | ',')
+                    })
+                    .map(|(offset, _)| index + offset)
+                    .unwrap_or(bytes.len());
+                let token = text[index..end].trim();
+                if token != "null" && token.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+                    insert_credential(token, known);
+                    record_literal(token, literals);
+                    matched = true;
+                }
+                index = end;
             }
             _ => index += 1,
         }
@@ -2642,6 +2772,29 @@ fn scan_quoted_pairs(text: &str, known: &mut BTreeSet<String>) -> bool {
 fn scan_existing_body_patterns(text: &str, known: &mut BTreeSet<String>) -> bool {
     let matched = scan_token_patterns(text, known);
     scan_pairs(&SENSITIVE_FORM_PAIR, text, known) || matched
+}
+
+fn collect_body_url_password_literals(
+    text: &str,
+    known: &mut BTreeSet<String>,
+    literals: &mut BTreeSet<String>,
+) -> bool {
+    let mut matched = false;
+    for captures in URL_PASSWORD.captures_iter(text) {
+        let raw = clean_pair_value(&captures[1]);
+        if raw.is_empty() {
+            continue;
+        }
+        matched = true;
+        record_literal(&raw, literals);
+        let _ = insert_generic_secret(&raw, known);
+        if let Some(decoded) = percent_decode(&raw)
+            && decoded != raw
+        {
+            let _ = insert_generic_secret(&decoded, known);
+        }
+    }
+    matched
 }
 
 fn scan_pairs(regex: &Regex, text: &str, known: &mut BTreeSet<String>) -> bool {

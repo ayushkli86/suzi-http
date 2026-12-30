@@ -672,6 +672,15 @@ mod sensitivity_tests {
             "# @form-field password=;SecretSuffix91\nPOST https://example.test/\n",
             "# @form-field password=abc&def\nPOST https://example.test/\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><credential value=\"LiteralXmlNestedSecret91\"/></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>LiteralXmlUnclosedElement91\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password value=\"LiteralXmlUnclosedAttr91\"\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><password></password>LiteralAfter91</password></login>\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\ncallback https://user:AbC@example.test/x\n",
+            "POST https://example.test/\nContent-Type: application/json\n\n{\"callback\":\"https://user:AbC@example.test/x\"}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nHere's the payload: {\"password\": [987654321]}\n",
+            "POST https://example.test/\nContent-Type: text/plain\n\nHere's the payload: {\"password\": {\"codes\": [987654321]}}\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data\n\nContent-Disposition: form-data; name=\"password\"\n\nLiteralMultipartNoBoundary91\n",
+            "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\nContent-Disposition: form-data; name=\"password\"\n\nLiteralMultipartNoMarkers91\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[Literal</password>Secret91]]></password></login>\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal<!-- </password> -->Secret91</password></login>\n",
             "POST https://example.test/\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"password\"\n\n--SecretLine91\n--b--\n",
@@ -750,6 +759,17 @@ mod sensitivity_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "malformed XML tag scan took {:?}",
+            started.elapsed()
+        );
+
+        let nested = format!("{}</password>", "<password>x".repeat(2_000));
+        let source =
+            format!("POST https://example.test/\nContent-Type: application/xml\n\n{nested}\n");
+        let started = std::time::Instant::now();
+        let _ = resolve(&source, &captures, &store);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "closed nested XML scan took {:?}",
             started.elapsed()
         );
 
