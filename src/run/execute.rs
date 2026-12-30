@@ -384,6 +384,9 @@ fn execute_request(
                 BodyMode::Live,
             ) {
                 Ok((mut resolved, request)) => {
+                    state
+                        .sensitive_literals
+                        .extend(resolved.sensitive_literals.iter().cloned());
                     let oauth_result = match request.directives.oauth.as_ref() {
                         Some(oauth) => {
                             ensure_client(
@@ -437,27 +440,18 @@ fn execute_request(
                     cookie_jar: &state.cookie_jar,
                     is_cancelled: ctx.is_cancelled,
                 };
-                let (result, complete) = {
-                    state
-                        .sensitive_literals
-                        .extend(resolved.sensitive_literals.iter().cloned());
-                    let (result, complete) = websocket::run_live(
-                        file,
-                        &request,
-                        resolved,
-                        &connect,
-                        &mut state.captures,
-                        &mut state.known_values,
-                    )?;
-                    (result, complete)
-                };
+                let (result, complete) = websocket::run_live(
+                    file,
+                    &request,
+                    resolved,
+                    &connect,
+                    &mut state.captures,
+                    &mut state.known_values,
+                )?;
                 (result, (complete && ctx.record_fixtures).then(Vec::new))
             }
             Ok((mut resolved, oauth, request)) => {
                 recorded_auth_values = resolved.auth_values.clone();
-                state
-                    .sensitive_literals
-                    .extend(resolved.sensitive_literals.iter().cloned());
                 let redirect_limit = request.directives.redirects.unwrap_or(DEFAULT_REDIRECTS);
                 // Transport-level credentials are sensitive even when the request template has
                 // no explicit secret: reqwest may attach a client identity.

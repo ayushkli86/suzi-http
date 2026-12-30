@@ -247,6 +247,14 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/oauth/token/redirect-short-origin" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://abc.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-external-lowerbody/302" => Response {
             status: 302,
             headers: vec![(
@@ -501,6 +509,22 @@ fn route(req: &Recorded) -> Response {
             headers: vec![(
                 "Location".into(),
                 "http://literalsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerxmlattr2/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalpasswordsecret91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerxmlattr3/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalsessionsecret91.attacker.invalid:9999/collect".into(),
             )],
             body: Vec::new(),
         },
@@ -16571,7 +16595,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 19] = [
+    let cases: [(&str, &str, &[&str]); 21] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16675,6 +16699,16 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "stray-quote.http",
             "POST {base}/redirect-external-lowerstrayquote/302\nContent-Type: text/plain\n\nprefix \"oops {\"password\":\"LiteralSecret91\"}\n",
             &["LiteralSecret91", "literalsecret91"],
+        ),
+        (
+            "xml-attr-after-attr.http",
+            "POST {base}/redirect-external-lowerxmlattr2/302\nContent-Type: application/xml\n\n<request id=\"1\" password=\"LiteralPasswordSecret91\">\n",
+            &["LiteralPasswordSecret91", "literalpasswordsecret91"],
+        ),
+        (
+            "xml-attr-spaces.http",
+            "POST {base}/redirect-external-lowerxmlattr3/302\nContent-Type: application/xml\n\n<request id=\"1\" session_id = \"LiteralSessionSecret91\">\n",
+            &["LiteralSessionSecret91", "literalsessionsecret91"],
         ),
     ];
     for (file, source, needles) in cases {
@@ -17558,6 +17592,41 @@ fn oauth_transport_error_redacts_short_literal_token_url_credentials() {
     assert!(!error.contains("AbC"), "{error}");
     assert!(!stdout(&out).contains("AbC"), "{}", stdout(&out));
     assert!(!stderr(&out).contains("AbC"), "{}", stderr(&out));
+}
+
+#[test]
+fn oauth_failure_redacts_target_short_literal_credentials_from_blocked_origin() {
+    let dir = TestDir::new("oauth-failure-target-short-literal");
+    let server = TestServer::start();
+    let base = server.base();
+    dir.write(
+        "oauth-failure.http",
+        &format!(
+            "# @oauth client_credentials {base}/oauth/token/redirect-short-origin client_id=id client_secret=client-secret\nGET {base}/me?session_id=AbC\n"
+        ),
+    );
+    let out = suzi(dir.path(), &["run", "oauth-failure.http", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout: {}, stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let doc = json(&out);
+    let error = doc["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("blocked redirect"), "{doc}");
+    assert!(
+        error.contains("http://***.attacker.invalid:9999"),
+        "{error}"
+    );
+    assert!(!error.contains("http://abc.attacker.invalid"), "{error}");
+    assert!(
+        !stdout(&out).contains("abc.attacker.invalid"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(server.request_count(), 1);
 }
 
 #[test]

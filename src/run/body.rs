@@ -658,6 +658,8 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><!-- LiteralCommentSecret91 --></password></login>\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>Literal&#88;mlEntity91</password></login>\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login password=\"Literal&#88;mlEntity91\">\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<request id=\"1\" password=\"LiteralPasswordSecret91\">\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<request id=\"1\" session_id = \"LiteralSessionSecret91\">\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix \"oops {\"password\":\"LiteralSecret91\"}\n",
             "POST https://example.test/\nContent-Type: multipart/form-data; boundary=boundary\n\n--boundary\nContent-Disposition: form-data; name=\"password\"\n\nLiteralMultipartSecret91\n--boundary--\n",
             "GET https://example.test/\nX-Access-Key: LiteralXAccessSecret91\n",
@@ -711,6 +713,21 @@ mod sensitivity_tests {
         let store = BTreeMap::new();
         let source = "POST https://example.test/\nContent-Type: text/plain\n\n\"password\": \"unterminated\n";
         assert!(resolve(source, &captures, &store));
+    }
+
+    #[test]
+    fn escaped_quote_body_scans_linearly() {
+        let captures = BTreeMap::new();
+        let store = BTreeMap::new();
+        let body = "\\\"".repeat(20_000);
+        let source = format!("POST https://example.test/\nContent-Type: text/plain\n\n{body}\n");
+        let started = std::time::Instant::now();
+        assert!(!resolve(&source, &captures, &store));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "escaped quote scan took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

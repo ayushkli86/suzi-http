@@ -1746,6 +1746,7 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
 
 fn collect_xml_attribute_values(
     text: &str,
+    tag_sensitive: bool,
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
     depth: usize,
@@ -1754,38 +1755,60 @@ fn collect_xml_attribute_values(
     let mut index = 0;
     let mut matched = false;
     while index < bytes.len() {
-        match bytes[index] {
-            b'"' | b'\'' => {
-                let quote = bytes[index];
-                let start = index + 1;
-                let Some(relative_end) = text[start..].find(quote as char) else {
-                    let raw = &text[start..];
-                    matched |= register_xml_value(raw, known, literals, depth);
-                    break;
-                };
-                let end = start + relative_end;
-                matched |= register_xml_value(&text[start..end], known, literals, depth);
-                index = end + 1;
-            }
-            b'=' => {
-                let mut next = index + 1;
-                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                    next += 1;
-                }
-                if next < bytes.len() && !matches!(bytes[next], b'"' | b'\'') {
-                    let end = text[next..]
-                        .char_indices()
-                        .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '/' | '>'))
-                        .map(|(offset, _)| next + offset)
-                        .unwrap_or(bytes.len());
-                    matched |= register_xml_value(&text[next..end], known, literals, depth);
-                    index = end;
-                } else {
-                    index += 1;
-                }
-            }
-            _ => index += 1,
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
         }
+        if index >= bytes.len() {
+            break;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric()
+                || matches!(bytes[index], b'_' | b'-' | b':' | b'.'))
+        {
+            index += 1;
+        }
+        let name = &text[name_start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if name.is_empty() || index >= bytes.len() || bytes[index] != b'=' {
+            if index == name_start {
+                index += 1;
+            }
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let (raw, next) = if bytes[index] == b'"' || bytes[index] == b'\'' {
+            let quote = bytes[index];
+            let value_start = index + 1;
+            let end = text[value_start..]
+                .find(quote as char)
+                .map(|relative| value_start + relative)
+                .unwrap_or(bytes.len());
+            (
+                &text[value_start..end],
+                if end < bytes.len() { end + 1 } else { end },
+            )
+        } else {
+            let value_start = index;
+            let end = text[value_start..]
+                .char_indices()
+                .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '/' | '>'))
+                .map(|(offset, _)| value_start + offset)
+                .unwrap_or(bytes.len());
+            (&text[value_start..end], end)
+        };
+        if tag_sensitive || crate::import::is_sensitive_key(name) {
+            matched |= register_xml_value(raw, known, literals, depth);
+        }
+        index = next;
     }
     matched
 }
@@ -1882,15 +1905,21 @@ fn collect_sensitive_xml_elements(
         if tag_end >= bytes.len() {
             break;
         }
-        if !crate::import::is_sensitive_key(local) {
-            index = tag_end + 1;
-            continue;
-        }
+        let tag_sensitive = crate::import::is_sensitive_key(local);
         let self_closing = tag_end > 0 && bytes[tag_end - 1] == b'/';
         let attributes_end = if self_closing { tag_end - 1 } else { tag_end };
         if cursor < attributes_end {
-            matched |=
-                collect_xml_attribute_values(&text[cursor..attributes_end], known, literals, depth);
+            matched |= collect_xml_attribute_values(
+                &text[cursor..attributes_end],
+                tag_sensitive,
+                known,
+                literals,
+                depth,
+            );
+        }
+        if !tag_sensitive {
+            index = tag_end + 1;
+            continue;
         }
         if self_closing {
             index = tag_end + 1;
@@ -1936,6 +1965,15 @@ fn collect_sensitive_quoted_pairs(
     while index < bytes.len() {
         let quote = bytes[index];
         if quote != b'"' && quote != b'\'' {
+            index += 1;
+            continue;
+        }
+        let backslashes = bytes[..index]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        if backslashes % 2 == 1 {
             index += 1;
             continue;
         }
