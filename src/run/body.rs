@@ -651,6 +651,9 @@ mod sensitivity_tests {
             "POST https://example.test/\nContent-Type: text/plain\n\n{\"pass\\u0077ord\":\"LiteralEscKeySecret91\",}\n",
             "POST https://example.test/\nContent-Type: text/plain\n\nprefix {\"pass\\u0077ord\": \"LiteralEscKeySecret91\"}\n",
             "POST https://example.test/\nContent-Type: application/xml\n\n<login><password>LiteralXmlSecret91</password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login password=\"LiteralXmlAttr91\">\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><![CDATA[LiteralCdata91]]></password></login>\n",
+            "POST https://example.test/\nContent-Type: application/xml\n\n<login><password><!-- LiteralCommentSecret91 --></password></login>\n",
             "GET https://example.test/\nX-Access-Key: LiteralXAccessSecret91\n",
             "GET https://example.test/?x-access-key=LiteralXAccessSecret91\n",
             "POST https://example.test/\nContent-Type: application/json\n\n{\"x-access-key\":\"LiteralXAccessSecret91\"}\n",
@@ -702,5 +705,15 @@ mod sensitivity_tests {
         let store = BTreeMap::new();
         let source = "POST https://example.test/\nContent-Type: text/plain\n\n\"password\": \"unterminated\n";
         assert!(resolve(source, &captures, &store));
+    }
+
+    #[test]
+    fn large_file_body_does_not_register_whole_text_or_lines() {
+        let mut known = BTreeSet::new();
+        let mut literals = BTreeSet::new();
+        let text = "ordinary line\n".repeat(1000);
+        crate::redact::register_file_body_bytes(text.as_bytes(), &mut known, &mut literals);
+        assert!(known.is_empty(), "{known:?}");
+        assert!(literals.is_empty(), "{literals:?}");
     }
 }

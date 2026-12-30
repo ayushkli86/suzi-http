@@ -1389,15 +1389,13 @@ pub fn register_file_body_bytes(
     known: &mut BTreeSet<String>,
     literals: &mut BTreeSet<String>,
 ) {
+    const MAX_REGISTERED_FILE_CHARS: usize = 4096;
     let text = String::from_utf8_lossy(bytes).replace('\u{FFFD}', "\n");
     let _ = request_has_credentials("", &[], Some(&text), known, literals);
     let trimmed = text.trim();
-    let _ = insert_generic_secret(trimmed, known);
-    record_literal(trimmed, literals);
-    for line in text.lines() {
-        let line = line.trim();
-        let _ = insert_generic_secret(line, known);
-        record_literal(line, literals);
+    if trimmed.len() <= MAX_REGISTERED_FILE_CHARS {
+        let _ = insert_generic_secret(trimmed, known);
+        record_literal(trimmed, literals);
     }
 }
 
@@ -1519,7 +1517,7 @@ fn text_has_credential_shape_at(
         let decoded_key = percent_decode(key);
         if crate::import::is_sensitive_key(decoded_key.as_deref().unwrap_or(key)) {
             matched = true;
-            let raw = clean_pair_value(value.trim().trim_matches(|ch| ch == '"' || ch == '\''));
+            let raw = extract_pair_value(value);
             insert_credential(&raw, known);
             record_literal(&raw, literals);
             if let Some(decoded) = percent_decode(&raw)
@@ -1673,6 +1671,23 @@ impl<'de> Visitor<'de> for RequestJsonScan<'_> {
     }
 }
 
+fn unwrap_xml_content(content: &str) -> &str {
+    let trimmed = content.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|rest| rest.strip_suffix("]]>"))
+    {
+        return inner;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("<!--")
+        .and_then(|rest| rest.strip_suffix("-->"))
+    {
+        return inner.trim();
+    }
+    trimmed
+}
+
 fn collect_sensitive_xml_elements(
     text: &str,
     known: &mut BTreeSet<String>,
@@ -1744,7 +1759,7 @@ fn collect_sensitive_xml_elements(
             break;
         };
         let content = &text[tag_end + 1..close_start];
-        let trimmed = content.trim();
+        let trimmed = unwrap_xml_content(content);
         if !trimmed.is_empty() {
             matched = true;
             insert_credential(trimmed, known);
@@ -1800,6 +1815,21 @@ fn collect_sensitive_quoted_pairs(
         index = end + 1;
     }
     matched
+}
+
+fn extract_pair_value(value: &str) -> String {
+    let trimmed = value.trim();
+    let raw = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        &rest[..end]
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'').unwrap_or(rest.len());
+        &rest[..end]
+    } else {
+        let end = trimmed.find(['>', '<', ')']).unwrap_or(trimmed.len());
+        trimmed[..end].trim_end()
+    };
+    clean_pair_value(raw)
 }
 
 fn decode_quoted_text(text: &str, index: usize, end: usize, quote: u8) -> String {

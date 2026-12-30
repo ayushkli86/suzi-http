@@ -472,6 +472,22 @@ fn route(req: &Recorded) -> Response {
             )],
             body: Vec::new(),
         },
+        "/redirect-external-lowerxmlattr/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalxmlattr91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
+        "/redirect-external-lowerxmlcdata/302" => Response {
+            status: 302,
+            headers: vec![(
+                "Location".into(),
+                "http://literalcdata91.attacker.invalid:9999/collect".into(),
+            )],
+            body: Vec::new(),
+        },
         "/redirect-set-short-cookie" => Response {
             status: 302,
             headers: vec![
@@ -16538,7 +16554,7 @@ fn multi_credential_bodies_and_headers_are_redacted_from_blocked_redirect_errors
 
 #[test]
 fn nested_and_delimited_credentials_are_blocked_and_redacted() {
-    let cases: [(&str, &str, &[&str]); 14] = [
+    let cases: [(&str, &str, &[&str]); 16] = [
         (
             "wrapped-json.http",
             "POST {base}/redirect-external-lowerednested/302\nContent-Type: application/json\n\n{\"payload\":\"{\\\"password\\\":\\\"LiteralNestedSecret91\\\"}\"}\n",
@@ -16617,6 +16633,16 @@ fn nested_and_delimited_credentials_are_blocked_and_redacted() {
             "space-form.http",
             "POST {base}/redirect-external-lowerformspace/302\nContent-Type: application/x-www-form-urlencoded\n\npassword = \"MixedCaseFormSecret91\"\n",
             &["MixedCaseFormSecret91", "mixedcaseformsecret91"],
+        ),
+        (
+            "xml-attribute.http",
+            "POST {base}/redirect-external-lowerxmlattr/302\nContent-Type: application/xml\n\n<login password=\"LiteralXmlAttr91\">\n",
+            &["LiteralXmlAttr91", "literalxmlattr91"],
+        ),
+        (
+            "xml-cdata.http",
+            "POST {base}/redirect-external-lowerxmlcdata/302\nContent-Type: application/xml\n\n<login><password><![CDATA[LiteralCdata91]]></password></login>\n",
+            &["LiteralCdata91", "literalcdata91"],
         ),
     ];
     for (file, source, needles) in cases {
